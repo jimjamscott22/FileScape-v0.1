@@ -1,0 +1,26 @@
+:root {
+  color-scheme: dark;
+  font-family: Inter, system-ui, sans-serif;
+  background: #0b1120;
+  color: #f8fafc;
+}
+
+body {
+  min-width: 0;
+  margin: 0;
+}
+
+main {
+  max-width: 32rem;
+  margin: 12vh auto 0;
+  padding: 2rem;
+}
+
+h1 {
+  margin: 0;
+  color: #38bdf8;
+}
+
+[role="status"] {
+  color: #cbd5e1;
+}
