@@ -1,22 +1,32 @@
 # FileScape-v0.1
-A cross-platform, interactive 3D filesystem explorer and storage analysis tool built with Rust, Tauri, React, and Three.js. Discover, visualize, and better understand your digital environment.
+
+FileScape is a cross-platform, read-only filesystem explorer. Phase 1 provides folder scanning, directory navigation, and a metadata inspector.
 
 ## Development
 
-The initial scaffold contains a React/Vite entry point, a Tauri v2 desktop shell, and a standalone Rust core crate. The welcome screen shows the current scaffold status.
-
-Use Node.js 24 and pnpm 11. Install stable Rust and the native dependencies for your platform to run Tauri. See the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for Ubuntu and Windows setup.
+Use Node.js 24, pnpm 11, and stable Rust. For the desktop app, install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for Ubuntu or Windows.
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm dev
+pnpm tauri dev
 ```
 
-Open http://localhost:1420 to view the starter screen in a browser. Use `pnpm tauri dev` to launch the desktop window on a machine with the native prerequisites.
+Choose a folder, review the scan options, and start the scan. Progress shows observed entries and bytes. Canceling preserves the entries already indexed. Use the directory list or table to enter a folder, and select an entry to inspect its details.
+
+Run `pnpm dev` and open http://localhost:1420 for the labeled browser demo. The demo uses built-in fixtures and requires no native prerequisites.
+
+## Checks
 
 ```sh
 pnpm build
+pnpm exec playwright install chromium
+pnpm test
+cargo fmt --all -- --check
+cargo clippy --locked -p filescape-core --all-targets -- -D warnings
 cargo test --locked -p filescape-core
+cargo check --locked -p filescape
 ```
 
-The [architecture notes](docs/architecture.md) describe the Phase 1 build order and filesystem boundaries.
+Use `FILESCAPE_CHROMIUM_PATH` to point the browser tests at a compatible local Chromium executable. The desktop Cargo check needs the native prerequisites. On each target OS, smoke-test choosing a temporary fixture folder, scanning it, canceling a longer scan, browsing its children, and confirming its byte totals in the inspector.
+
+See [architecture and filesystem semantics](docs/architecture.md) for platform behavior and scope.

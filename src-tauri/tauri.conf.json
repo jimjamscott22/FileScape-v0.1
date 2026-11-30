@@ -21,7 +21,7 @@
     ],
     "security": {
       "capabilities": [],
-      "csp": "default-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {
