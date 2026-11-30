@@ -1,0 +1,11 @@
+[package]
+name = "filescape"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+filescape-core = { path = "../crates/filescape-core" }
+tauri = "2"

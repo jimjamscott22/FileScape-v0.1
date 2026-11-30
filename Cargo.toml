@@ -1,0 +1,4 @@
+[workspace]
+members = ["crates/filescape-core", "src-tauri"]
+default-members = ["crates/filescape-core"]
+resolver = "2"
