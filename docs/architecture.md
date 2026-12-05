@@ -1,12 +1,25 @@
 # FileScape architecture
 
-The Cargo workspace contains `filescape-core` and the Tauri desktop host. The core is the default Cargo workspace member so its checks run without building the desktop host. Vite serves the same React entry point for browser development and the native window. The shell uses local assets, a restrictive production CSP, and currently registers zero application commands.
+The Cargo workspace contains an independently testable Rust core and the Tauri desktop host. React uses a typed adapter for both native IPC and the labeled browser demo. All assets and demo files are bundled locally. The content security policy permits the local Tauri IPC endpoint.
 
-## Phase 1 implementation order
+## Phase 1 scan lifecycle
 
-1. Develop the read-only scanner in the core crate. Walk explicitly selected roots in a bounded background task, keep native paths in Rust, support cancellation and record partial results and recoverable errors.
-2. Add the native folder picker and typed IPC for scan status, paginated children and node details. Keep byte totals and IDs lossless at the JavaScript boundary.
-3. Build directory browsing and the inspector against the typed contracts. Provide a browser mock with labeled demo data for the same flows.
-4. Verify fixture accounting, cancellation and error handling. Smoke-test the native workflow on Ubuntu and Windows with the required WebView dependencies.
+1. The OS folder picker gives the desktop host a native path. The host keeps that path in Rust and gives the UI a one-use root token and a display string.
+2. The host starts one blocking worker for the selected folder. The worker holds at most one directory iterator at a time and checks for cancellation between entries. The scan index doubles as the traversal queue.
+3. The UI polls progress by scan ID. The host publishes counters at most about every 75 milliseconds and retains the terminal result. Polling avoids queued progress events and lets the UI ignore responses from a replaced scan. The list and inspector become available after completion or cancellation.
+4. The in-memory index serves one page at a time through scan-local node IDs. The children command accepts limits from 1 to 200 and uses directory enumeration order. Missing entries and invalid pages return typed errors. A successful start replaces the previous index.
 
-The scaffold keeps the repository's MIT license and uses `com.filescape.desktop` as a provisional application identifier. Installer packaging and graphics dependencies are deferred.
+## Filesystem semantics
+
+- Scans use link metadata, never open file contents, and exclude symlinks and Windows reparse points from descent. Unix scans can stay on the root device using device IDs. Unix bind mounts on the same device are outside that detection. On Windows the reparse check is the current mount and junction safeguard. A scan of Linux `/` excludes `/proc`, `/sys`, and `/dev`.
+- Hidden entries are included by default. Exact-name exclusions match case-sensitively across the scan. Excluded directories prune their descendants. Exclusion counts track skipped entries or subtree roots that traversal encounters.
+- Logical totals sum regular-file sizes per path. This counts each hard link separately. Unix allocated bytes come from reported 512-byte blocks and are shown per file. Windows allocated bytes and file identity are currently unavailable. The inspector displays Unix device and inode identity and Unix permission bits. Windows shows the read-only attribute.
+- Rust retains native paths. Display strings can lose information for non-UTF-8 names. Copying in the inspector copies the displayed path. Byte values cross IPC as decimal strings and are formatted with `BigInt`. Node IDs are in-memory vector indexes and are valid only for their scan.
+- Directory totals are separate from file sizes. Failed reads and canceled branches are marked partial and propagate to ancestors. Overflows saturate at the supported maximum and mark totals partial. Excluded hidden or named entries are outside the selected scope.
+- Scans observe a live filesystem. Entries may change between metadata lookup and directory enumeration. The scanner rechecks directories before opening them, but pathname-based traversal cannot make concurrent renames or link substitutions atomic. The index is kept in memory and grows with the number of entries.
+
+## Phase boundary
+
+Phase 1 includes folder selection, scan options and progress, a paginated directory list and table, breadcrumb and history navigation, an inspector, and the browser demo. The directory list follows the current folder and its ancestor path. Automatic recents, persistent panel preferences, and opening or revealing entries are outside this pass.
+
+CI is configured to check Linux and Windows compilation and run the browser flow on Linux. Browser tests exercise the demo adapter. Native smoke testing covers the OS folder picker, desktop IPC, and filesystem semantics separately.

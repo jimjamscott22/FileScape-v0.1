@@ -1,1 +1,5 @@
-//! Platform-independent entry point for FileScape's filesystem scanning and analysis core.
+//! Read-only filesystem traversal and scan-local indexing.
+
+mod scanner;
+
+pub use scanner::*;

@@ -30,3 +30,7 @@ dist/
 
 # Generated Tauri schemas
 /src-tauri/gen/
+
+# Browser test artifacts
+/test-results/
+/playwright-report/
