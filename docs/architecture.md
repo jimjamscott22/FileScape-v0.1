@@ -22,4 +22,9 @@ The Cargo workspace contains an independently testable Rust core and the Tauri d
 
 Phase 1 includes folder selection, scan options and progress, a paginated directory list and table, breadcrumb and history navigation, an inspector, and the browser demo. The directory list follows the current folder and its ancestor path. Automatic recents, persistent panel preferences, and opening or revealing entries are outside this pass.
 
-CI is configured to check Linux and Windows compilation and run the browser flow on Linux. Browser tests exercise the demo adapter. Native smoke testing covers the OS folder picker, desktop IPC, and filesystem semantics separately.
+CI checks Linux and Windows compilation and runs the browser flow on Linux. Browser tests exercise the demo adapter.
+
+## Native verification
+
+- **Ubuntu 26.04.1, WebKitGTK 2.52.6.** On December 10, 2026, the native build of `93f10ff` passed a scripted smoke test on an isolated X11 display. The test used the GTK folder picker, scanned a temporary fixture, navigated into a subfolder and back, and checked the inspector's 8-byte directory total and 3-byte file size. It canceled a second scan of a 150,000-file fixture and confirmed that the partial index was available.
+- **Windows.** The desktop compile check passed on [GitHub Actions](https://github.com/jimjamscott22/FileScape-v0.1/actions/runs/47455068938). The native folder picker, scan, cancellation, and inspector still need a runtime smoke test on Windows.
