@@ -77,3 +77,30 @@ test("sorts entries by size by default and supports column sorting and folders-f
   await expect.poll(rowNames).toEqual(["data.csv", "README.md"]);
 });
 
+test("keeps directory tree decoupled from table sort and supports direct sibling navigation", async ({ page }) => {
+  await chooseDemo(page);
+  await page.getByRole("button", { name: "Start scan" }).click();
+  await expect(page.getByRole("contentinfo").getByRole("status")).toHaveText("Completed");
+
+  const tree = page.getByRole("complementary", { name: "Directory tree" });
+  const treeEntries = () => tree.locator("button.entry").allTextContents();
+
+  // Tree sorts directories alphabetically even while table defaults to size descending
+  await expect.poll(treeEntries).toEqual(["FileScape Demo", "Notes", "Projects"]);
+
+  // Enter Projects from the table, then jump directly to sibling Notes from the tree
+  await page.getByRole("button", { name: "Enter Projects" }).click();
+  await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible();
+  await expect(tree.getByRole("button", { name: "Projects" })).toHaveAttribute("aria-current", "location");
+  await tree.getByRole("button", { name: "Notes" }).click();
+  await expect(page.getByRole("heading", { name: "Notes" })).toBeVisible();
+  await expect(tree.getByRole("button", { name: "Notes" })).toHaveAttribute("aria-current", "location");
+
+  // Collapse and re-expand the root branch in the tree
+  await tree.getByRole("button", { name: "Collapse FileScape Demo" }).click();
+  await expect.poll(treeEntries).toEqual(["FileScape Demo"]);
+  await tree.getByRole("button", { name: "Expand FileScape Demo" }).click();
+  await expect.poll(treeEntries).toEqual(["FileScape Demo", "Notes", "Projects"]);
+});
+
+

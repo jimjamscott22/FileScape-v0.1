@@ -16,6 +16,7 @@ const FLAG_HAS_MODIFIED: u8 = 1 << 2;
 const FLAG_HAS_CREATED: u8 = 1 << 3;
 const FLAG_HAS_ACCESSED: u8 = 1 << 4;
 const FLAG_HAS_IDENTITY: u8 = 1 << 5;
+const FLAG_HAS_SUBDIRS: u8 = 1 << 6;
 
 fn decimal<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(value)
@@ -89,6 +90,14 @@ impl ChildSort {
             directories_first: false,
         }
     }
+
+    pub const fn name_asc() -> Self {
+        Self {
+            field: SortField::Name,
+            direction: SortDirection::Asc,
+            directories_first: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -143,6 +152,7 @@ pub struct Node {
     pub permissions: String,
     pub file_identity: Option<String>,
     pub child_count: usize,
+    pub has_subdirectories: bool,
     pub partial: bool,
     pub error: Option<ScanError>,
 }
@@ -176,6 +186,14 @@ impl NodeRecord {
 
     fn set_partial(&mut self) {
         self.flags |= FLAG_PARTIAL;
+    }
+
+    fn has_subdirectories(&self) -> bool {
+        self.flags & FLAG_HAS_SUBDIRS != 0
+    }
+
+    fn set_has_subdirectories(&mut self) {
+        self.flags |= FLAG_HAS_SUBDIRS;
     }
 
     fn name_span(&self) -> (usize, u32) {
@@ -391,6 +409,7 @@ impl Scan {
             permissions: record.format_permissions(),
             file_identity: record.file_identity(&self.devices),
             child_count: record.child_count as usize,
+            has_subdirectories: record.has_subdirectories(),
             partial: record.is_partial(),
             error: record.error,
         })
@@ -403,11 +422,62 @@ impl Scan {
         limit: usize,
         sort: ChildSort,
     ) -> Option<(Vec<usize>, Option<usize>)> {
+        self.query_children(id, offset, limit, sort, false)
+    }
+
+    pub fn directories(
+        &self,
+        id: usize,
+        offset: usize,
+        limit: usize,
+        sort: ChildSort,
+    ) -> Option<(Vec<usize>, Option<usize>)> {
+        self.query_children(id, offset, limit, sort, true)
+    }
+
+    fn query_children(
+        &self,
+        id: usize,
+        offset: usize,
+        limit: usize,
+        sort: ChildSort,
+        directories_only: bool,
+    ) -> Option<(Vec<usize>, Option<usize>)> {
         let node = self.nodes.get(id)?;
         if node.kind != Kind::Directory || limit == 0 || limit > 200 {
             return None;
         }
-        let count = node.child_count as usize;
+        let start = node.first_child as usize;
+        let total = node.child_count as usize;
+
+        if !directories_only {
+            if offset > total {
+                return None;
+            }
+            let end = offset.saturating_add(limit).min(total);
+            let next_offset = (end < total).then_some(end);
+            if offset == end {
+                return Some((Vec::new(), next_offset));
+            }
+            if !sort.directories_first && sort.field == SortField::ScanOrder {
+                let items = match sort.direction {
+                    SortDirection::Asc => (start + offset..start + end).collect(),
+                    SortDirection::Desc => {
+                        let rev_start = start + total - end;
+                        let rev_end = start + total - offset;
+                        (rev_start..rev_end).rev().collect()
+                    }
+                };
+                return Some((items, next_offset));
+            }
+            let mut ids: Vec<usize> = (start..start + total).collect();
+            return Some((self.select_page(&mut ids, offset, end, sort), next_offset));
+        }
+
+        let mut ids: Vec<usize> = (start..start + total)
+            .filter(|&child_id| self.nodes[child_id].kind == Kind::Directory)
+            .collect();
+        let count = ids.len();
         if offset > count {
             return None;
         }
@@ -416,29 +486,31 @@ impl Scan {
         if offset == end {
             return Some((Vec::new(), next_offset));
         }
-        let start = node.first_child as usize;
-        if !sort.directories_first && sort.field == SortField::ScanOrder {
-            let items = match sort.direction {
-                SortDirection::Asc => (start + offset..start + end).collect(),
-                SortDirection::Desc => {
-                    let rev_start = start + count - end;
-                    let rev_end = start + count - offset;
-                    (rev_start..rev_end).rev().collect()
-                }
-            };
-            return Some((items, next_offset));
+        if sort.field == SortField::ScanOrder {
+            if sort.direction == SortDirection::Desc {
+                ids.reverse();
+            }
+            return Some((ids[offset..end].to_vec(), next_offset));
         }
+        Some((self.select_page(&mut ids, offset, end, sort), next_offset))
+    }
 
-        let mut ids: Vec<usize> = (start..start + count).collect();
+    fn select_page(
+        &self,
+        ids: &mut [usize],
+        offset: usize,
+        end: usize,
+        sort: ChildSort,
+    ) -> Vec<usize> {
         let cmp = |&a: &usize, &b: &usize| self.compare_nodes(a, b, sort);
-        if end < count {
+        if end < ids.len() {
             ids.select_nth_unstable_by(end - 1, cmp);
         }
         if offset > 0 {
             ids[..end].select_nth_unstable_by(offset, cmp);
         }
         ids[offset..end].sort_unstable_by(cmp);
-        Some((ids[offset..end].to_vec(), next_offset))
+        ids[offset..end].to_vec()
     }
 
     fn compare_nodes(&self, a_id: usize, b_id: usize, sort: ChildSort) -> CmpOrdering {
@@ -850,8 +922,12 @@ pub fn scan(
                     record_error(&mut progress, &mut nodes, Some(id), ScanError::Overflow);
                 }
             }
+            let is_dir = child.kind == Kind::Directory;
             nodes.push(child);
             nodes[id].child_count += 1;
+            if is_dir {
+                nodes[id].set_has_subdirectories();
+            }
             progress.entries += 1;
             report(progress);
         }
@@ -1238,5 +1314,52 @@ mod tests {
         assert!(original.file_identity.is_some());
         assert_eq!(original.file_identity, link.file_identity);
         assert_eq!(original.allocated_bytes, link.allocated_bytes);
+    }
+
+    #[test]
+    fn directories_query_is_independent_of_mixed_children_and_paginates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for index in 0..5 {
+            fs::write(root.join(format!("large-{index}.bin")), vec![0u8; 64]).unwrap();
+        }
+        fs::create_dir(root.join("zeta_dir")).unwrap();
+        fs::create_dir(root.join("Alpha_dir")).unwrap();
+        fs::create_dir(root.join("beta_dir")).unwrap();
+        fs::write(root.join("beta_dir/only-file.txt"), b"hi").unwrap();
+
+        let scan = scan(root, OPTIONS, &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(scan.node(0).unwrap().has_subdirectories);
+
+        // Mixed children page 1 sorted by size descending contains only large files
+        let (mixed_page, _) = scan.children(0, 0, 3, ChildSort::default()).unwrap();
+        assert!(mixed_page
+            .iter()
+            .all(|&id| scan.node(id).unwrap().kind == Kind::File));
+
+        // Directory-only query finds all 3 subdirectories sorted alphabetically across pages
+        let (page1, next) = scan.directories(0, 0, 2, ChildSort::name_asc()).unwrap();
+        assert_eq!(next, Some(2));
+        let (page2, end) = scan.directories(0, 2, 2, ChildSort::name_asc()).unwrap();
+        assert_eq!(end, None);
+
+        let names: Vec<String> = page1
+            .iter()
+            .chain(page2.iter())
+            .map(|&id| scan.node(id).unwrap().name)
+            .collect();
+        assert_eq!(names, vec!["Alpha_dir", "beta_dir", "zeta_dir"]);
+
+        // Leaf directory containing only a file reports has_subdirectories = false
+        let beta = scan.node(page1[1]).unwrap();
+        assert_eq!(beta.name, "beta_dir");
+        assert!(!beta.has_subdirectories);
+        assert_eq!(
+            scan.directories(beta.id, 0, 10, ChildSort::name_asc()),
+            Some((Vec::new(), None))
+        );
+        assert!(scan
+            .directories(beta.id, 1, 10, ChildSort::name_asc())
+            .is_none());
     }
 }

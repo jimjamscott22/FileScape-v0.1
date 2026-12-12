@@ -273,6 +273,32 @@ pub fn get_children(
 }
 
 #[tauri::command]
+pub fn get_directories(
+    explorer: State<'_, Explorer>,
+    scan_id: String,
+    node_id: usize,
+    offset: usize,
+    limit: usize,
+    sort: Option<ChildSort>,
+) -> Result<Page, RequestError> {
+    with_index(&explorer, &scan_id, |index| {
+        let (ids, next_offset) = index
+            .directories(
+                node_id,
+                offset,
+                limit,
+                sort.unwrap_or_else(ChildSort::name_asc),
+            )
+            .ok_or(RequestError::InvalidNodeOrPage)?;
+        let items = ids
+            .into_iter()
+            .map(|id| index.node(id).expect("indexed directory"))
+            .collect();
+        Ok(Page { items, next_offset })
+    })
+}
+
+#[tauri::command]
 pub fn get_node_details(
     explorer: State<'_, Explorer>,
     scan_id: String,

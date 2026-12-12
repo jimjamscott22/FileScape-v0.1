@@ -5,6 +5,7 @@ export type SortField = "scanOrder" | "name" | "size" | "kind" | "modified";
 export type SortDirection = "asc" | "desc";
 export type ChildSort = { field: SortField; direction: SortDirection; directoriesFirst: boolean };
 export const defaultSort: ChildSort = { field: "size", direction: "desc", directoriesFirst: false };
+export const directorySort: ChildSort = { field: "name", direction: "asc", directoriesFirst: false };
 
 export type Root = { token: string; path: string };
 export type Node = {
@@ -22,6 +23,7 @@ export type Node = {
   permissions: string;
   fileIdentity: string | null;
   childCount: number;
+  hasSubdirectories: boolean;
   partial: boolean;
   error: string | null;
 };
@@ -48,6 +50,8 @@ const native = {
   cancel: (scanId: string) => invoke<void>("cancel_scan", { scanId }),
   children: (scanId: string, nodeId: number, offset: number, limit: number, sort: ChildSort = defaultSort) =>
     invoke<Page>("get_children", { scanId, nodeId, offset, limit, sort }),
+  directories: (scanId: string, nodeId: number, offset: number, limit: number, sort: ChildSort = directorySort) =>
+    invoke<Page>("get_directories", { scanId, nodeId, offset, limit, sort }),
   details: (scanId: string, nodeId: number) => invoke<Node>("get_node_details", { scanId, nodeId }),
 };
 
@@ -71,7 +75,7 @@ function demoNode(
     accessedSeconds: null,
     permissions: bytes === undefined ? "0755" : "0644",
     fileIdentity: null,
-    childCount: 0, partial: false, error: null,
+    childCount: 0, hasSubdirectories: false, partial: false, error: null,
   };
 }
 const fixtures = [
@@ -201,6 +205,13 @@ const demo: typeof native = {
       .sort((a, b) => compareDemoNodes(a, b, sort));
     return { items: entries.slice(offset, offset + limit), nextOffset: offset + limit < entries.length ? offset + limit : null };
   },
+  directories: async (id, nodeId, offset, limit, sort = directorySort) => {
+    const nodes = await demoIndex(id);
+    const entries = nodes
+      .filter((node) => node.parentId === nodeId && node.kind === "directory")
+      .sort((a, b) => compareDemoNodes(a, b, sort));
+    return { items: entries.slice(offset, offset + limit), nextOffset: offset + limit < entries.length ? offset + limit : null };
+  },
   details: async (id, nodeId) => {
     const node = (await demoIndex(id)).find((item) => item.id === nodeId);
     if (!node) throw new Error("Unknown entry");
@@ -213,6 +224,7 @@ async function demoIndex(id: string) {
   return jobFor(id).nodes.slice(0, status.progress.entries).map((node, _, indexed) => ({
     ...node,
     childCount: indexed.filter((entry) => entry.parentId === node.id).length,
+    hasSubdirectories: indexed.some((entry) => entry.parentId === node.id && entry.kind === "directory"),
     descendantBytes: node.kind === "directory"
       ? indexed.filter((entry) => entry.path.startsWith(node.path + "/"))
         .reduce((sum, entry) => sum + BigInt(entry.logicalBytes ?? 0), 0n).toString()

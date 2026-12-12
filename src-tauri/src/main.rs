@@ -12,6 +12,7 @@ fn main() {
             explorer::get_scan_status,
             explorer::cancel_scan,
             explorer::get_children,
+            explorer::get_directories,
             explorer::get_node_details,
         ])
         .run(tauri::generate_context!())

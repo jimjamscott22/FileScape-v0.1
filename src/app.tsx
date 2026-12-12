@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   defaultSort,
   demoMode,
+  directorySort,
   explorer,
   type ChildSort,
   type Node,
@@ -13,6 +14,7 @@ import {
 } from "./explorer-api";
 
 const pageSize = 100;
+const directoryPageSize = 100;
 const number = new Intl.NumberFormat();
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
 const errors: Record<string, string> = {
@@ -180,6 +182,7 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
   const [position, setPosition] = useState(0);
   const [history, setHistory] = useState<Node[][]>([]);
   const [sort, setSort] = useState<ChildSort>(defaultSort);
+  const [selected, setSelected] = useState<Node | null>(null);
   const [problem, setProblem] = useState("");
 
   useEffect(() => {
@@ -188,24 +191,32 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
       if (active) {
         setTrail([node]);
         setHistory([[node]]);
+        setSelected(node);
       }
     }, (error) => { if (active) setProblem(errorText(error)); });
     return () => { active = false; };
   }, [scanId, rootId]);
 
   function navigate(next: Node[]) {
-    if (next.at(-1)?.id === trail.at(-1)?.id) return;
+    const target = next.at(-1);
+    if (!target) return;
+    setSelected(target);
+    if (target.id === trail.at(-1)?.id) return;
     setHistory([...history.slice(0, position + 1), next]);
     setPosition(position + 1);
     setTrail(next);
   }
 
   function move(step: number) {
-    setTrail(history[position + step]);
+    const next = history[position + step];
+    setTrail(next);
     setPosition(position + step);
+    setSelected(next.at(-1) ?? null);
   }
 
+  const rootNode = trail[0];
   const folder = trail.at(-1);
+  const inspected = selected ?? folder;
   return (
     <main className="workspace">
       <nav className="navigation" aria-label="Folder navigation">
@@ -217,32 +228,216 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
         ))}
       </nav>
       {problem && <p className="alert" role="alert">{problem}</p>}
-      {folder && (
-        <Folder
-          key={folder.id}
-          scanId={scanId}
-          folder={folder}
-          trail={trail}
-          sort={sort}
-          onSortChange={setSort}
-          navigate={navigate}
-        />
+      {rootNode && folder && inspected && (
+        <div className="explorer">
+          <DirectoryTree
+            scanId={scanId}
+            root={rootNode}
+            trail={trail}
+            onNavigate={navigate}
+          />
+          <Folder
+            key={`folder-${folder.id}`}
+            scanId={scanId}
+            folder={folder}
+            trail={trail}
+            sort={sort}
+            onSortChange={setSort}
+            selected={inspected}
+            onSelect={setSelected}
+            navigate={navigate}
+          />
+          <Inspector key={`inspector-${inspected.id}`} entry={inspected} />
+        </div>
       )}
     </main>
   );
 }
 
-function Folder({ scanId, folder, trail, sort, onSortChange, navigate }: {
+type DirectoryBranch = {
+  items: Node[];
+  nextOffset: number | null;
+  loading: boolean;
+  error: string;
+};
+
+function DirectoryTree({ scanId, root, trail, onNavigate }: {
+  scanId: string;
+  root: Node;
+  trail: Node[];
+  onNavigate: (trail: Node[]) => void;
+}) {
+  const [expanded, setExpanded] = useState<Record<number, boolean>>(() => ({ [root.id]: true }));
+  const [branches, setBranches] = useState<Record<number, DirectoryBranch>>({});
+  const branchesRef = useRef(branches);
+  branchesRef.current = branches;
+  const inFlightRef = useRef(new Set<string>());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const loadBranch = useCallback((nodeId: number, offset: number) => {
+    const key = `${nodeId}:${offset}`;
+    if (inFlightRef.current.has(key)) return;
+    inFlightRef.current.add(key);
+    setBranches((prev) => ({
+      ...prev,
+      [nodeId]: {
+        items: offset === 0 ? [] : (prev[nodeId]?.items ?? []),
+        nextOffset: prev[nodeId]?.nextOffset ?? null,
+        loading: true,
+        error: "",
+      },
+    }));
+    explorer.directories(scanId, nodeId, offset, directoryPageSize, directorySort).then(
+      (result) => {
+        inFlightRef.current.delete(key);
+        if (!mountedRef.current) return;
+        setBranches((prev) => {
+          const existing = offset === 0 ? [] : (prev[nodeId]?.items ?? []);
+          const seen = new Set(existing.map((item) => item.id));
+          const merged = [...existing, ...result.items.filter((item) => !seen.has(item.id))];
+          return {
+            ...prev,
+            [nodeId]: {
+              items: merged,
+              nextOffset: result.nextOffset,
+              loading: false,
+              error: "",
+            },
+          };
+        });
+      },
+      (error) => {
+        inFlightRef.current.delete(key);
+        if (!mountedRef.current) return;
+        setBranches((prev) => ({
+          ...prev,
+          [nodeId]: {
+            items: prev[nodeId]?.items ?? [],
+            nextOffset: prev[nodeId]?.nextOffset ?? null,
+            loading: false,
+            error: errorText(error),
+          },
+        }));
+      },
+    );
+  }, [scanId]);
+
+  useEffect(() => {
+    const toExpand = trail.filter((item) => item.hasSubdirectories);
+    if (toExpand.length === 0) return;
+    setExpanded((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const item of toExpand) {
+        if (!next[item.id]) {
+          next[item.id] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    for (const item of toExpand) {
+      if (!branchesRef.current[item.id]) {
+        loadBranch(item.id, 0);
+      }
+    }
+  }, [trail, loadBranch]);
+
+  function toggleBranch(node: Node) {
+    const nextOpen = !expanded[node.id];
+    setExpanded((prev) => ({ ...prev, [node.id]: nextOpen }));
+    if (nextOpen && node.hasSubdirectories && !branchesRef.current[node.id]) {
+      loadBranch(node.id, 0);
+    }
+  }
+
+  const currentFolderId = trail.at(-1)?.id;
+  const trailChildByParent = new Map<number, Node>();
+  for (let index = 0; index + 1 < trail.length; index++) {
+    trailChildByParent.set(trail[index].id, trail[index + 1]);
+  }
+
+  function renderNode(node: Node, nodeTrail: Node[]) {
+    const isExpanded = Boolean(expanded[node.id]);
+    const branch = branches[node.id];
+    const activeChild = trailChildByParent.get(node.id);
+    const loadedItems = branch?.items ?? [];
+    const visibleChildren = activeChild && !loadedItems.some((item) => item.id === activeChild.id)
+      ? [...loadedItems, activeChild]
+      : loadedItems;
+
+    return (
+      <li key={node.id}>
+        <div className="tree-row">
+          {node.hasSubdirectories ? (
+            <button
+              type="button"
+              className="tree-toggle"
+              aria-expanded={isExpanded}
+              aria-label={`${isExpanded ? "Collapse" : "Expand"} ${node.name}`}
+              onClick={() => toggleBranch(node)}
+            >
+              {isExpanded ? "▾" : "▸"}
+            </button>
+          ) : (
+            <span className="tree-spacer" aria-hidden="true" />
+          )}
+          <button
+            type="button"
+            className="entry"
+            aria-current={currentFolderId === node.id ? "location" : undefined}
+            onClick={() => onNavigate(nodeTrail)}
+          >
+            {node.name}
+          </button>
+        </div>
+        {isExpanded && node.hasSubdirectories && (
+          <ul className="tree">
+            {visibleChildren.map((child) => renderNode(child, [...nodeTrail, child]))}
+            {branch?.loading && <li className="tree-status">Loading folders…</li>}
+            {branch?.error && <li className="alert" role="alert">{branch.error}</li>}
+            {branch && branch.nextOffset !== null && !branch.loading && (
+              <li>
+                <button
+                  type="button"
+                  className="tree-more"
+                  onClick={() => loadBranch(node.id, branch.nextOffset!)}
+                >
+                  Load more folders
+                </button>
+              </li>
+            )}
+          </ul>
+        )}
+      </li>
+    );
+  }
+
+  return (
+    <aside className="directories" aria-label="Directory tree">
+      <h2>Directories</h2>
+      <ul className="tree tree-root">{renderNode(root, [root])}</ul>
+    </aside>
+  );
+}
+
+function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect, navigate }: {
   scanId: string;
   folder: Node;
   trail: Node[];
   sort: ChildSort;
   onSortChange: (sort: ChildSort) => void;
+  selected: Node;
+  onSelect: (entry: Node) => void;
   navigate: (trail: Node[]) => void;
 }) {
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<Page | null>(null);
-  const [selected, setSelected] = useState(folder);
   const [problem, setProblem] = useState("");
 
   useEffect(() => {
@@ -286,77 +481,62 @@ function Folder({ scanId, folder, trail, sort, onSortChange, navigate }: {
   }
 
   return (
-    <div className="explorer">
-      <aside className="directories" aria-label="Directory tree">
-        <h2>Directories</h2>
-        <ol className="tree">{trail.map((item, index) => (
-          <li key={item.id}>
-            <button className="entry" aria-current={folder.id === item.id ? "location" : undefined}
-              onClick={() => { setSelected(item); navigate(trail.slice(0, index + 1)); }}>{item.name}</button>
-          </li>
-        ))}</ol>
-        <ul className="tree children">{page?.items.filter((entry) => entry.kind === "directory").map((entry) => (
-          <li key={entry.id}><button className="entry" onClick={() => navigate([...trail, entry])}>{entry.name}</button></li>
-        ))}</ul>
-      </aside>
-      <section className="contents" aria-labelledby="folder">
-        <div className="contents-header">
-          <h1 id="folder">{folder.name}</h1>
-          <label className="sort-toggle">
-            <input
-              type="checkbox"
-              checked={sort.directoriesFirst}
-              onChange={(event) => updateSort({ ...sort, directoriesFirst: event.target.checked })}
-            />
-            Folders first
-          </label>
-        </div>
-        {folder.partial && <p>Partial results · totals reflect observed entries.</p>}
-        {problem ? <p className="alert" role="alert">{problem}</p> : !page ? <p>Loading entries…</p> :
-          page.items.length === 0 ? <p>{folder.partial ? "No entries were indexed here." : "No entries in this view."}</p> :
-          <div className="table-scroll"><table>
-            <thead><tr>
-              <th scope="col" aria-sort={ariaSort("name")}>
-                <button type="button" className="sort-header" onClick={() => toggleField("name")}>
-                  Name{sortIndicator("name")}
-                </button>
-              </th>
-              <th scope="col" aria-sort={ariaSort("kind")}>
-                <button type="button" className="sort-header" onClick={() => toggleField("kind")}>
-                  Kind{sortIndicator("kind")}
-                </button>
-              </th>
-              <th scope="col" aria-sort={ariaSort("size")}>
-                <button type="button" className="sort-header" onClick={() => toggleField("size")}>
-                  Logical size{sortIndicator("size")}
-                </button>
-              </th>
-              <th scope="col" aria-sort={ariaSort("modified")}>
-                <button type="button" className="sort-header" onClick={() => toggleField("modified")}>
-                  Modified{sortIndicator("modified")}
-                </button>
-              </th>
-              <th scope="col">Open</th>
-            </tr></thead>
-            <tbody>{page.items.map((entry) => (
-              <tr key={entry.id} onDoubleClick={entry.kind === "directory" ? () => navigate([...trail, entry]) : undefined}>
-                <td><button className="entry" aria-pressed={selected.id === entry.id} onClick={() => setSelected(entry)}>{entry.name}</button></td>
-                <td>{entry.kind}</td>
-                <td>{entry.partial && "≥ "}{bytes(entry.descendantBytes ?? entry.logicalBytes)}</td>
-                <td className="timestamp">{timestamp(entry.modifiedSeconds)}</td>
-                <td>{entry.kind === "directory" && <button aria-label={`Enter ${entry.name}`}
-                  onClick={() => navigate([...trail, entry])}>Enter</button>}</td>
-              </tr>
-            ))}</tbody>
-          </table></div>}
-        {(offset > 0 || page?.nextOffset != null) && <nav className="pagination" aria-label="Entry pages">
-          <button disabled={!page || offset === 0} onClick={() => changePage(offset - pageSize)}>Previous</button>
-          <span>Page {offset / pageSize + 1}</span>
-          <button disabled={page?.nextOffset == null} onClick={() => { if (page?.nextOffset != null) changePage(page.nextOffset); }}>Next</button>
-        </nav>}
-      </section>
-      <Inspector key={selected.id} entry={selected} />
-    </div>
+    <section className="contents" aria-labelledby="folder">
+      <div className="contents-header">
+        <h1 id="folder">{folder.name}</h1>
+        <label className="sort-toggle">
+          <input
+            type="checkbox"
+            checked={sort.directoriesFirst}
+            onChange={(event) => updateSort({ ...sort, directoriesFirst: event.target.checked })}
+          />
+          Folders first
+        </label>
+      </div>
+      {folder.partial && <p>Partial results · totals reflect observed entries.</p>}
+      {problem ? <p className="alert" role="alert">{problem}</p> : !page ? <p>Loading entries…</p> :
+        page.items.length === 0 ? <p>{folder.partial ? "No entries were indexed here." : "No entries in this view."}</p> :
+        <div className="table-scroll"><table>
+          <thead><tr>
+            <th scope="col" aria-sort={ariaSort("name")}>
+              <button type="button" className="sort-header" onClick={() => toggleField("name")}>
+                Name{sortIndicator("name")}
+              </button>
+            </th>
+            <th scope="col" aria-sort={ariaSort("kind")}>
+              <button type="button" className="sort-header" onClick={() => toggleField("kind")}>
+                Kind{sortIndicator("kind")}
+              </button>
+            </th>
+            <th scope="col" aria-sort={ariaSort("size")}>
+              <button type="button" className="sort-header" onClick={() => toggleField("size")}>
+                Logical size{sortIndicator("size")}
+              </button>
+            </th>
+            <th scope="col" aria-sort={ariaSort("modified")}>
+              <button type="button" className="sort-header" onClick={() => toggleField("modified")}>
+                Modified{sortIndicator("modified")}
+              </button>
+            </th>
+            <th scope="col">Open</th>
+          </tr></thead>
+          <tbody>{page.items.map((entry) => (
+            <tr key={entry.id} onDoubleClick={entry.kind === "directory" ? () => navigate([...trail, entry]) : undefined}>
+              <td><button className="entry" aria-pressed={selected.id === entry.id} onClick={() => onSelect(entry)}>{entry.name}</button></td>
+              <td>{entry.kind}</td>
+              <td>{entry.partial && "≥ "}{bytes(entry.descendantBytes ?? entry.logicalBytes)}</td>
+              <td className="timestamp">{timestamp(entry.modifiedSeconds)}</td>
+              <td>{entry.kind === "directory" && <button aria-label={`Enter ${entry.name}`}
+                onClick={() => navigate([...trail, entry])}>Enter</button>}</td>
+            </tr>
+          ))}</tbody>
+        </table></div>}
+      {(offset > 0 || page?.nextOffset != null) && <nav className="pagination" aria-label="Entry pages">
+        <button disabled={!page || offset === 0} onClick={() => changePage(offset - pageSize)}>Previous</button>
+        <span>Page {offset / pageSize + 1}</span>
+        <button disabled={page?.nextOffset == null} onClick={() => { if (page?.nextOffset != null) changePage(page.nextOffset); }}>Next</button>
+      </nav>}
+    </section>
   );
 }
 

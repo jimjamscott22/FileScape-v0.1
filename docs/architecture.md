@@ -7,7 +7,7 @@ The Cargo workspace contains an independently testable Rust core and the Tauri d
 1. The OS folder picker gives the desktop host a native path. The host keeps that path in Rust and gives the UI a one-use root token and a display string.
 2. The host starts one blocking worker for the selected folder. The worker holds at most one directory iterator at a time and checks for cancellation between entries. The scan index doubles as the traversal queue.
 3. The UI polls progress by scan ID. The host publishes counters at most about every 75 milliseconds and retains the terminal result. Polling avoids queued progress events and lets the UI ignore responses from a replaced scan. The list and inspector become available after completion or cancellation.
-4. The in-memory index stores compact fixed-width node records, an arena of raw entry names, and contiguous BFS child ranges per directory. It serves one page at a time through scan-local node IDs with deterministic Rust-side sorting (`size`, `name`, `kind`, `modified`, or `scanOrder`, plus optional directories-first ordering) using `O(N)` partial selection per page (`limit` from 1 to 200). Missing entries and invalid pages return typed errors. A successful start replaces the previous index.
+4. The in-memory index stores compact fixed-width node records, an arena of raw entry names, and contiguous BFS child ranges per directory. It serves one page at a time through scan-local node IDs with deterministic Rust-side sorting (`size`, `name`, `kind`, `modified`, or `scanOrder`, plus optional directories-first ordering) using `O(N)` partial selection per page (`limit` from 1 to 200). A dedicated directory-only query (`get_directories`) backs the expandable sidebar tree independently of table pagination and sorting. Missing entries and invalid pages return typed errors. A successful start replaces the previous index.
 
 ## Filesystem semantics
 
@@ -20,7 +20,7 @@ The Cargo workspace contains an independently testable Rust core and the Tauri d
 
 ## Phase boundary
 
-Phase 1 includes folder selection, scan options and progress, a paginated and sortable directory list and table, breadcrumb and history navigation, an inspector, and the browser demo. The directory list follows the current folder and its ancestor path. Automatic recents, persistent panel preferences, and opening or revealing entries are outside this pass.
+Phase 1 includes folder selection, scan options and progress, a paginated and sortable directory table, an independently queried expandable directory tree, breadcrumb and history navigation, an inspector, and the browser demo. Automatic recents, persistent panel preferences, and opening or revealing entries are outside this pass.
 
 CI checks Linux and Windows compilation and runs the browser flow on Linux. Browser tests exercise the demo adapter.
 
