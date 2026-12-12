@@ -53,3 +53,27 @@ test("keeps the selected root when an exclusion is invalid", async ({ page }) =>
   await expect(page.getByRole("alert")).toContainText("without path separators");
   await expect(exclusions).toHaveValue("Projects/data.csv");
 });
+
+test("sorts entries by size by default and supports column sorting and folders-first", async ({ page }) => {
+  await chooseDemo(page);
+  await page.getByRole("button", { name: "Start scan" }).click();
+  await expect(page.getByRole("contentinfo").getByRole("status")).toHaveText("Completed");
+
+  const rowNames = () => page.locator("tbody tr td:first-child button").allTextContents();
+  await expect.poll(rowNames).toEqual(["Projects", "Notes", ".preferences"]);
+
+  // Toggle Logical size to ascending: smallest (.preferences) first
+  await page.getByRole("button", { name: /Logical size/ }).click();
+  await expect.poll(rowNames).toEqual([".preferences", "Notes", "Projects"]);
+
+  // Enable Folders first while still sorting by Logical size ascending
+  await page.getByRole("checkbox", { name: "Folders first" }).check();
+  await expect.poll(rowNames).toEqual(["Notes", "Projects", ".preferences"]);
+
+  // Sort by Name ascending, then verify sort persists when entering Projects
+  await page.getByRole("button", { name: /Name/ }).click();
+  await expect.poll(rowNames).toEqual(["Notes", "Projects", ".preferences"]);
+  await page.getByRole("button", { name: "Enter Projects" }).click();
+  await expect.poll(rowNames).toEqual(["data.csv", "README.md"]);
+});
+

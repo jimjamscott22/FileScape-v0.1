@@ -1,11 +1,21 @@
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use std::{
+    borrow::Cow,
+    cmp::Ordering as CmpOrdering,
+    ffi::OsStr,
     fs::{self, Metadata},
     io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+const FLAG_PARTIAL: u8 = 1 << 0;
+const FLAG_HAS_ALLOCATED: u8 = 1 << 1;
+const FLAG_HAS_MODIFIED: u8 = 1 << 2;
+const FLAG_HAS_CREATED: u8 = 1 << 3;
+const FLAG_HAS_ACCESSED: u8 = 1 << 4;
+const FLAG_HAS_IDENTITY: u8 = 1 << 5;
 
 fn decimal<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(value)
@@ -22,6 +32,63 @@ pub enum Kind {
     File,
     Symlink,
     Special,
+}
+
+fn kind_rank(kind: Kind) -> u8 {
+    match kind {
+        Kind::Directory => 0,
+        Kind::File => 1,
+        Kind::Symlink => 2,
+        Kind::Special => 3,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SortField {
+    ScanOrder,
+    Name,
+    #[default]
+    Size,
+    Kind,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SortDirection {
+    Asc,
+    #[default]
+    Desc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildSort {
+    pub field: SortField,
+    pub direction: SortDirection,
+    #[serde(default)]
+    pub directories_first: bool,
+}
+
+impl Default for ChildSort {
+    fn default() -> Self {
+        Self {
+            field: SortField::Size,
+            direction: SortDirection::Desc,
+            directories_first: false,
+        }
+    }
+}
+
+impl ChildSort {
+    pub const fn scan_order() -> Self {
+        Self {
+            field: SortField::ScanOrder,
+            direction: SortDirection::Asc,
+            directories_first: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -55,13 +122,12 @@ pub struct Progress {
     pub last_error: Option<ScanError>,
 }
 
-#[derive(Debug, Serialize)]
+/// Materialized view of an indexed filesystem entry for IPC and inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
     pub id: usize,
     pub parent_id: Option<usize>,
-    #[serde(skip)]
-    pub native_path: PathBuf,
     pub path: String,
     pub name: String,
     pub kind: Kind,
@@ -79,20 +145,255 @@ pub struct Node {
     pub child_count: usize,
     pub partial: bool,
     pub error: Option<ScanError>,
-    #[serde(skip)]
-    children: Vec<usize>,
+}
+
+/// Compact internal representation stored contiguously per scan.
+/// Full paths are reconstructed on demand from `Scan::root_path` and `parent_id` links.
+#[derive(Debug)]
+struct NodeRecord {
+    primary_bytes: u64,
+    allocated_bytes: u64,
+    modified_seconds: i64,
+    created_seconds: i64,
+    accessed_seconds: i64,
+    inode: u64,
+    name_start: usize,
+    parent_id: u32,
+    first_child: u32,
+    child_count: u32,
+    name_len: u32,
+    permissions: u16,
+    device_index: u16,
+    kind: Kind,
+    error: Option<ScanError>,
+    flags: u8,
+}
+
+impl NodeRecord {
+    fn is_partial(&self) -> bool {
+        self.flags & FLAG_PARTIAL != 0
+    }
+
+    fn set_partial(&mut self) {
+        self.flags |= FLAG_PARTIAL;
+    }
+
+    fn name_span(&self) -> (usize, u32) {
+        (self.name_start, self.name_len)
+    }
+
+    fn logical_bytes(&self) -> Option<u64> {
+        (self.kind == Kind::File).then_some(self.primary_bytes)
+    }
+
+    fn allocated_bytes(&self) -> Option<u64> {
+        (self.flags & FLAG_HAS_ALLOCATED != 0).then_some(self.allocated_bytes)
+    }
+
+    fn descendant_bytes(&self) -> Option<u64> {
+        (self.kind == Kind::Directory).then_some(self.primary_bytes)
+    }
+
+    fn sortable_bytes(&self) -> Option<u64> {
+        matches!(self.kind, Kind::Directory | Kind::File).then_some(self.primary_bytes)
+    }
+
+    fn modified_seconds(&self) -> Option<i64> {
+        (self.flags & FLAG_HAS_MODIFIED != 0).then_some(self.modified_seconds)
+    }
+
+    fn created_seconds(&self) -> Option<i64> {
+        (self.flags & FLAG_HAS_CREATED != 0).then_some(self.created_seconds)
+    }
+
+    fn accessed_seconds(&self) -> Option<i64> {
+        (self.flags & FLAG_HAS_ACCESSED != 0).then_some(self.accessed_seconds)
+    }
+
+    fn file_identity(&self, devices: &[u64]) -> Option<String> {
+        if self.flags & FLAG_HAS_IDENTITY == 0 {
+            return None;
+        }
+        let dev = devices.get(self.device_index as usize)?;
+        Some(format!("{dev}:{}", self.inode))
+    }
+
+    fn format_permissions(&self) -> String {
+        #[cfg(unix)]
+        {
+            format!("{:04o}", self.permissions)
+        }
+        #[cfg(not(unix))]
+        {
+            if self.permissions != 0 {
+                "Read-only attribute set"
+            } else {
+                "Read-only attribute clear"
+            }
+            .to_owned()
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct NameArena {
+    bytes: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl NameArena {
+    fn push(&mut self, name: &OsStr) -> Result<(usize, u32), ScanError> {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = name.as_bytes();
+        let start = self.bytes.len();
+        let len = u32::try_from(raw.len()).map_err(|_| ScanError::Overflow)?;
+        self.bytes.extend_from_slice(raw);
+        Ok((start, len))
+    }
+
+    fn get(&self, (start, len): (usize, u32)) -> Cow<'_, OsStr> {
+        use std::os::unix::ffi::OsStrExt;
+        Cow::Borrowed(OsStr::from_bytes(&self.bytes[start..start + len as usize]))
+    }
+
+    fn cmp_ascii_case_insensitive(&self, a: (usize, u32), b: (usize, u32)) -> CmpOrdering {
+        let a = &self.bytes[a.0..a.0 + a.1 as usize];
+        let b = &self.bytes[b.0..b.0 + b.1 as usize];
+        a.iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(b.iter().map(u8::to_ascii_lowercase))
+            .then_with(|| a.cmp(b))
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default)]
+struct NameArena {
+    units: Vec<u16>,
+}
+
+#[cfg(windows)]
+impl NameArena {
+    fn push(&mut self, name: &OsStr) -> Result<(usize, u32), ScanError> {
+        use std::os::windows::ffi::OsStrExt;
+        let start = self.units.len();
+        self.units.extend(name.encode_wide());
+        let len = u32::try_from(self.units.len() - start).map_err(|_| ScanError::Overflow)?;
+        Ok((start, len))
+    }
+
+    fn get(&self, (start, len): (usize, u32)) -> Cow<'_, OsStr> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        Cow::Owned(OsString::from_wide(
+            &self.units[start..start + len as usize],
+        ))
+    }
+
+    fn cmp_ascii_case_insensitive(&self, a: (usize, u32), b: (usize, u32)) -> CmpOrdering {
+        let a = &self.units[a.0..a.0 + a.1 as usize];
+        let b = &self.units[b.0..b.0 + b.1 as usize];
+        let lower = |unit: &u16| {
+            if *unit >= u16::from(b'A') && *unit <= u16::from(b'Z') {
+                *unit + 32
+            } else {
+                *unit
+            }
+        };
+        a.iter()
+            .map(lower)
+            .cmp(b.iter().map(lower))
+            .then_with(|| a.cmp(b))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+#[derive(Debug, Default)]
+struct NameArena {
+    entries: Vec<Box<OsStr>>,
+}
+
+#[cfg(not(any(unix, windows)))]
+impl NameArena {
+    fn push(&mut self, name: &OsStr) -> Result<(usize, u32), ScanError> {
+        let index = self.entries.len();
+        self.entries.push(name.into());
+        Ok((index, 0))
+    }
+
+    fn get(&self, (index, _): (usize, u32)) -> Cow<'_, OsStr> {
+        Cow::Borrowed(&self.entries[index])
+    }
+
+    fn cmp_ascii_case_insensitive(&self, a: (usize, u32), b: (usize, u32)) -> CmpOrdering {
+        let a = self.entries[a.0].as_encoded_bytes();
+        let b = self.entries[b.0].as_encoded_bytes();
+        a.iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(b.iter().map(u8::to_ascii_lowercase))
+            .then_with(|| a.cmp(b))
+    }
 }
 
 #[derive(Debug)]
 pub struct Scan {
-    nodes: Vec<Node>,
+    root_path: PathBuf,
+    nodes: Vec<NodeRecord>,
+    names: NameArena,
+    devices: Vec<u64>,
     pub progress: Progress,
     pub canceled: bool,
 }
 
 impl Scan {
-    pub fn node(&self, id: usize) -> Option<&Node> {
-        self.nodes.get(id)
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Reconstruct the lossless native path for an indexed node.
+    pub fn native_path(&self, id: usize) -> Option<PathBuf> {
+        if id >= self.nodes.len() {
+            return None;
+        }
+        Some(reconstruct_path(
+            &self.root_path,
+            &self.nodes,
+            &self.names,
+            id,
+        ))
+    }
+
+    pub fn node(&self, id: usize) -> Option<Node> {
+        let record = self.nodes.get(id)?;
+        let native_path = reconstruct_path(&self.root_path, &self.nodes, &self.names, id);
+        let name = self
+            .names
+            .get(record.name_span())
+            .to_string_lossy()
+            .into_owned();
+        Some(Node {
+            id,
+            parent_id: (id != 0).then_some(record.parent_id as usize),
+            path: native_path.to_string_lossy().into_owned(),
+            name,
+            kind: record.kind,
+            logical_bytes: record.logical_bytes(),
+            allocated_bytes: record.allocated_bytes(),
+            descendant_bytes: record.descendant_bytes(),
+            modified_seconds: record.modified_seconds().map(|seconds| seconds.to_string()),
+            created_seconds: record.created_seconds().map(|seconds| seconds.to_string()),
+            accessed_seconds: record.accessed_seconds().map(|seconds| seconds.to_string()),
+            permissions: record.format_permissions(),
+            file_identity: record.file_identity(&self.devices),
+            child_count: record.child_count as usize,
+            partial: record.is_partial(),
+            error: record.error,
+        })
     }
 
     pub fn children(
@@ -100,15 +401,119 @@ impl Scan {
         id: usize,
         offset: usize,
         limit: usize,
-    ) -> Option<(&[usize], Option<usize>)> {
-        let node = self.node(id)?;
+        sort: ChildSort,
+    ) -> Option<(Vec<usize>, Option<usize>)> {
+        let node = self.nodes.get(id)?;
         if node.kind != Kind::Directory || limit == 0 || limit > 200 {
             return None;
         }
-        let end = offset.saturating_add(limit).min(node.children.len());
-        let items = node.children.get(offset..end)?;
-        Some((items, (end < node.children.len()).then_some(end)))
+        let count = node.child_count as usize;
+        if offset > count {
+            return None;
+        }
+        let end = offset.saturating_add(limit).min(count);
+        let next_offset = (end < count).then_some(end);
+        if offset == end {
+            return Some((Vec::new(), next_offset));
+        }
+        let start = node.first_child as usize;
+        if !sort.directories_first && sort.field == SortField::ScanOrder {
+            let items = match sort.direction {
+                SortDirection::Asc => (start + offset..start + end).collect(),
+                SortDirection::Desc => {
+                    let rev_start = start + count - end;
+                    let rev_end = start + count - offset;
+                    (rev_start..rev_end).rev().collect()
+                }
+            };
+            return Some((items, next_offset));
+        }
+
+        let mut ids: Vec<usize> = (start..start + count).collect();
+        let cmp = |&a: &usize, &b: &usize| self.compare_nodes(a, b, sort);
+        if end < count {
+            ids.select_nth_unstable_by(end - 1, cmp);
+        }
+        if offset > 0 {
+            ids[..end].select_nth_unstable_by(offset, cmp);
+        }
+        ids[offset..end].sort_unstable_by(cmp);
+        Some((ids[offset..end].to_vec(), next_offset))
     }
+
+    fn compare_nodes(&self, a_id: usize, b_id: usize, sort: ChildSort) -> CmpOrdering {
+        let a = &self.nodes[a_id];
+        let b = &self.nodes[b_id];
+        if sort.directories_first {
+            let a_is_dir = a.kind == Kind::Directory;
+            let b_is_dir = b.kind == Kind::Directory;
+            if a_is_dir != b_is_dir {
+                return b_is_dir.cmp(&a_is_dir);
+            }
+        }
+        let primary = match sort.field {
+            SortField::ScanOrder => match sort.direction {
+                SortDirection::Asc => a_id.cmp(&b_id),
+                SortDirection::Desc => b_id.cmp(&a_id),
+            },
+            SortField::Name => {
+                let ord = self
+                    .names
+                    .cmp_ascii_case_insensitive(a.name_span(), b.name_span());
+                match sort.direction {
+                    SortDirection::Asc => ord,
+                    SortDirection::Desc => ord.reverse(),
+                }
+            }
+            SortField::Size => cmp_optional(a.sortable_bytes(), b.sortable_bytes(), sort.direction),
+            SortField::Kind => {
+                let ord = kind_rank(a.kind).cmp(&kind_rank(b.kind));
+                match sort.direction {
+                    SortDirection::Asc => ord,
+                    SortDirection::Desc => ord.reverse(),
+                }
+            }
+            SortField::Modified => {
+                cmp_optional(a.modified_seconds(), b.modified_seconds(), sort.direction)
+            }
+        };
+        primary
+            .then_with(|| {
+                self.names
+                    .cmp_ascii_case_insensitive(a.name_span(), b.name_span())
+            })
+            .then_with(|| a_id.cmp(&b_id))
+    }
+}
+
+fn cmp_optional<T: Ord>(a: Option<T>, b: Option<T>, direction: SortDirection) -> CmpOrdering {
+    match (a, b) {
+        (Some(a), Some(b)) => match direction {
+            SortDirection::Asc => a.cmp(&b),
+            SortDirection::Desc => b.cmp(&a),
+        },
+        (Some(_), None) => CmpOrdering::Less,
+        (None, Some(_)) => CmpOrdering::Greater,
+        (None, None) => CmpOrdering::Equal,
+    }
+}
+
+fn reconstruct_path(root: &Path, nodes: &[NodeRecord], names: &NameArena, id: usize) -> PathBuf {
+    if id == 0 {
+        return root.to_path_buf();
+    }
+    let mut chain = Vec::new();
+    let mut current = id;
+    while current != 0 {
+        chain.push(current);
+        current = nodes[current].parent_id as usize;
+    }
+    let mut path = root.to_path_buf();
+    for ancestor in chain.into_iter().rev() {
+        let name = names.get(nodes[ancestor].name_span());
+        path.push(&*name);
+    }
+    path
 }
 
 fn kind(metadata: &Metadata) -> Kind {
@@ -131,32 +536,27 @@ fn kind(metadata: &Metadata) -> Kind {
     }
 }
 
-fn timestamp(value: io::Result<SystemTime>) -> Option<String> {
+fn timestamp(value: io::Result<SystemTime>) -> Option<i64> {
     let time = value.ok()?;
-    let seconds = match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => i128::from(duration.as_secs()),
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).ok(),
         Err(error) => {
             let duration = error.duration();
-            -i128::from(duration.as_secs()) - i128::from(duration.subsec_nanos() != 0)
+            let seconds = i128::from(duration.as_secs()) + i128::from(duration.subsec_nanos() != 0);
+            i64::try_from(-seconds).ok()
         }
-    };
-    Some(seconds.to_string())
+    }
 }
 
-fn permissions(metadata: &Metadata) -> String {
+fn permissions(metadata: &Metadata) -> u16 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        format!("{:04o}", metadata.permissions().mode() & 0o7777)
+        (metadata.permissions().mode() & 0o7777) as u16
     }
     #[cfg(not(unix))]
     {
-        if metadata.permissions().readonly() {
-            "Read-only attribute set"
-        } else {
-            "Read-only attribute clear"
-        }
-        .to_owned()
+        u16::from(metadata.permissions().readonly())
     }
 }
 
@@ -175,14 +575,14 @@ fn allocated(metadata: &Metadata) -> Option<u64> {
 
 fn record_error(
     progress: &mut Progress,
-    nodes: &mut [Node],
+    nodes: &mut [NodeRecord],
     parent: Option<usize>,
     error: ScanError,
 ) {
     progress.errors += 1;
     progress.last_error = Some(error);
     if let Some(parent) = parent.and_then(|id| nodes.get_mut(id)) {
-        parent.partial = true;
+        parent.set_partial();
         parent.error.get_or_insert(error);
     }
 }
@@ -194,7 +594,7 @@ pub struct Options<'a> {
     pub excluded_names: &'a [String],
 }
 
-fn hidden(path: &Path, metadata: &Metadata) -> bool {
+fn hidden(name: &OsStr, metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -203,8 +603,7 @@ fn hidden(path: &Path, metadata: &Metadata) -> bool {
         }
     }
     let _ = metadata;
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+    name.as_encoded_bytes().starts_with(b".")
 }
 
 fn add_bytes(total: &mut u64, bytes: u64) -> bool {
@@ -231,11 +630,11 @@ fn crosses_filesystem(root: &Metadata, entry: &Metadata) -> bool {
     }
 }
 
-fn file_identity(metadata: &Metadata) -> Option<String> {
+fn file_identity(metadata: &Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+        Some((metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
     {
@@ -244,32 +643,86 @@ fn file_identity(metadata: &Metadata) -> Option<String> {
     }
 }
 
-fn make_node(id: usize, parent_id: Option<usize>, path: PathBuf, metadata: &Metadata) -> Node {
+fn intern_device(devices: &mut Vec<u64>, device: u64) -> Option<u16> {
+    if let Some(index) = devices.iter().position(|&existing| existing == device) {
+        return u16::try_from(index).ok();
+    }
+    let index = u16::try_from(devices.len()).ok()?;
+    devices.push(device);
+    Some(index)
+}
+
+fn make_record(
+    parent_id: Option<u32>,
+    name_span: (usize, u32),
+    metadata: &Metadata,
+    devices: &mut Vec<u64>,
+) -> NodeRecord {
     let kind = kind(metadata);
-    let logical_bytes = (kind == Kind::File).then_some(metadata.len());
-    Node {
-        id,
-        parent_id,
-        path: path.to_string_lossy().into_owned(),
-        name: path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned(),
-        native_path: path,
-        kind,
-        logical_bytes,
-        allocated_bytes: logical_bytes.and_then(|_| allocated(metadata)),
-        descendant_bytes: (kind == Kind::Directory).then_some(0),
-        modified_seconds: timestamp(metadata.modified()),
-        created_seconds: timestamp(metadata.created()),
-        accessed_seconds: timestamp(metadata.accessed()),
-        permissions: permissions(metadata),
-        file_identity: file_identity(metadata),
+    let primary_bytes = if kind == Kind::File {
+        metadata.len()
+    } else {
+        0
+    };
+    let mut flags = 0u8;
+    let allocated_bytes = if kind == Kind::File {
+        match allocated(metadata) {
+            Some(bytes) => {
+                flags |= FLAG_HAS_ALLOCATED;
+                bytes
+            }
+            None => 0,
+        }
+    } else {
+        0
+    };
+    let modified_seconds = match timestamp(metadata.modified()) {
+        Some(seconds) => {
+            flags |= FLAG_HAS_MODIFIED;
+            seconds
+        }
+        None => 0,
+    };
+    let created_seconds = match timestamp(metadata.created()) {
+        Some(seconds) => {
+            flags |= FLAG_HAS_CREATED;
+            seconds
+        }
+        None => 0,
+    };
+    let accessed_seconds = match timestamp(metadata.accessed()) {
+        Some(seconds) => {
+            flags |= FLAG_HAS_ACCESSED;
+            seconds
+        }
+        None => 0,
+    };
+    let (device_index, inode) = match file_identity(metadata)
+        .and_then(|(dev, ino)| intern_device(devices, dev).map(|index| (index, ino)))
+    {
+        Some((index, ino)) => {
+            flags |= FLAG_HAS_IDENTITY;
+            (index, ino)
+        }
+        None => (0, 0),
+    };
+    NodeRecord {
+        primary_bytes,
+        allocated_bytes,
+        modified_seconds,
+        created_seconds,
+        accessed_seconds,
+        inode,
+        name_start: name_span.0,
+        parent_id: parent_id.unwrap_or(u32::MAX),
+        first_child: 0,
         child_count: 0,
-        partial: false,
+        name_len: name_span.1,
+        permissions: permissions(metadata),
+        device_index,
+        kind,
         error: None,
-        children: Vec::new(),
+        flags,
     }
 }
 
@@ -287,34 +740,40 @@ pub fn scan(
         return Err(ScanError::InvalidRoot);
     }
 
+    let root_path = root.to_path_buf();
+    let mut names = NameArena::default();
+    let mut devices = Vec::new();
+    let root_name = root.file_name().unwrap_or(root.as_os_str());
+    let root_span = names.push(root_name)?;
+
     let mut progress = Progress {
         entries: 1,
         ..Progress::default()
     };
-    let mut nodes = vec![make_node(0, None, root.to_path_buf(), &root_metadata)];
+    let mut nodes = vec![make_record(None, root_span, &root_metadata, &mut devices)];
     let mut cursor = 0;
     report(progress);
 
     while cursor < nodes.len() && !cancel.load(Ordering::Relaxed) {
         let id = cursor;
         cursor += 1;
-        if nodes[id].kind != Kind::Directory || nodes[id].partial {
+        if nodes[id].kind != Kind::Directory || nodes[id].is_partial() {
             continue;
         }
-        let path = &nodes[id].native_path;
-        let entries = fs::symlink_metadata(path).and_then(|metadata| {
+        let path = reconstruct_path(&root_path, &nodes, &names, id);
+        let entries = fs::symlink_metadata(&path).and_then(|metadata| {
             if kind(&metadata) != Kind::Directory {
                 return Err(io::ErrorKind::NotFound.into());
             }
             if options.stay_on_filesystem && crosses_filesystem(&root_metadata, &metadata) {
                 return Ok(None);
             }
-            fs::read_dir(path).map(Some)
+            fs::read_dir(&path).map(Some)
         });
         let mut entries = match entries {
             Ok(Some(entries)) => entries,
             Ok(None) => {
-                nodes[id].partial = true;
+                nodes[id].set_partial();
                 progress.excluded += 1;
                 report(progress);
                 continue;
@@ -326,54 +785,72 @@ pub fn scan(
             }
         };
 
+        let Ok(first_child) = u32::try_from(nodes.len()) else {
+            record_error(&mut progress, &mut nodes, Some(id), ScanError::Overflow);
+            report(progress);
+            continue;
+        };
+        let parent_id = id as u32;
+        nodes[id].first_child = first_child;
+
         loop {
             if cancel.load(Ordering::Relaxed) {
-                nodes[id].partial = true;
+                nodes[id].set_partial();
                 break;
             }
             let Some(entry) = entries.next() else { break };
-            let metadata = entry.and_then(|entry| {
-                let path = entry.path();
-                let metadata = fs::symlink_metadata(&path)?;
-                Ok((path, metadata))
+            let entry_data = entry.and_then(|entry| {
+                let metadata = entry.metadata()?;
+                Ok((entry.file_name(), metadata))
             });
-            let (path, metadata) = match metadata {
-                Ok(metadata) => metadata,
+            let (file_name, metadata) = match entry_data {
+                Ok(data) => data,
                 Err(error) => {
                     record_error(&mut progress, &mut nodes, Some(id), error.kind().into());
                     report(progress);
                     continue;
                 }
             };
-            let excluded_name = path.file_name().is_some_and(|name| {
-                options
-                    .excluded_names
-                    .iter()
-                    .any(|excluded| name == std::ffi::OsStr::new(excluded))
-            });
+            let excluded_name = options
+                .excluded_names
+                .iter()
+                .any(|excluded| file_name.as_os_str() == OsStr::new(excluded));
             let pseudo_filesystem = cfg!(target_os = "linux")
+                && id == 0
                 && root == Path::new("/")
-                && matches!(path.to_str(), Some("/proc" | "/sys" | "/dev"));
+                && matches!(file_name.to_str(), Some("proc" | "sys" | "dev"));
             if excluded_name
                 || pseudo_filesystem
-                || (!options.include_hidden && hidden(&path, &metadata))
+                || (!options.include_hidden && hidden(&file_name, &metadata))
             {
                 progress.excluded += 1;
                 report(progress);
                 continue;
             }
 
-            let child_id = nodes.len();
-            let mut child = make_node(child_id, Some(id), path, &metadata);
-            if let Some(bytes) = child.logical_bytes {
+            if nodes.len() >= u32::MAX as usize {
+                record_error(&mut progress, &mut nodes, Some(id), ScanError::Overflow);
+                report(progress);
+                break;
+            }
+            let name_span = match names.push(&file_name) {
+                Ok(span) => span,
+                Err(error) => {
+                    record_error(&mut progress, &mut nodes, Some(id), error);
+                    report(progress);
+                    continue;
+                }
+            };
+
+            let mut child = make_record(Some(parent_id), name_span, &metadata, &mut devices);
+            if let Some(bytes) = child.logical_bytes() {
                 if !add_bytes(&mut progress.logical_bytes, bytes) {
-                    child.partial = true;
+                    child.set_partial();
                     child.error = Some(ScanError::Overflow);
                     record_error(&mut progress, &mut nodes, Some(id), ScanError::Overflow);
                 }
             }
             nodes.push(child);
-            nodes[id].children.push(child_id);
             nodes[id].child_count += 1;
             progress.entries += 1;
             report(progress);
@@ -384,24 +861,20 @@ pub fn scan(
     if canceled {
         for node in &mut nodes[cursor..] {
             if node.kind == Kind::Directory {
-                node.partial = true;
+                node.set_partial();
             }
         }
     }
     for id in (1..nodes.len()).rev() {
         let child = &nodes[id];
-        let parent_id = child.parent_id.expect("non-root node has a parent");
-        let bytes = child.descendant_bytes.or(child.logical_bytes).unwrap_or(0);
-        let child_partial = child.partial;
+        let parent_id = child.parent_id as usize;
+        let bytes = child.sortable_bytes().unwrap_or(0);
+        let child_partial = child.is_partial();
         let parent = &mut nodes[parent_id];
-        parent.partial |= child_partial;
-        if !add_bytes(
-            parent
-                .descendant_bytes
-                .as_mut()
-                .expect("parent is a directory"),
-            bytes,
-        ) {
+        if child_partial {
+            parent.set_partial();
+        }
+        if !add_bytes(&mut parent.primary_bytes, bytes) {
             record_error(
                 &mut progress,
                 &mut nodes,
@@ -411,7 +884,10 @@ pub fn scan(
         }
     }
     Ok(Scan {
+        root_path,
         nodes,
+        names,
+        devices,
         progress,
         canceled,
     })
@@ -428,6 +904,15 @@ mod tests {
     };
 
     #[test]
+    fn node_record_remains_compact() {
+        assert!(
+            std::mem::size_of::<NodeRecord>() <= 88,
+            "NodeRecord grew to {} bytes",
+            std::mem::size_of::<NodeRecord>()
+        );
+    }
+
+    #[test]
     fn aggregates_nested_files_and_paginates_without_double_counting() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -437,22 +922,163 @@ mod tests {
         fs::write(root.join("empty"), []).unwrap();
         let scan = scan(root, OPTIONS, &AtomicBool::new(false), |_| {}).unwrap();
 
+        assert_eq!(scan.len(), 5);
         assert_eq!(scan.progress.entries, 5);
         assert_eq!(scan.progress.logical_bytes, 8);
         assert_eq!(scan.node(0).unwrap().descendant_bytes, Some(8));
-        let (first, next) = scan.children(0, 0, 2).unwrap();
-        let (last, end) = scan.children(0, next.unwrap(), 2).unwrap();
+        let (first, next) = scan.children(0, 0, 2, ChildSort::scan_order()).unwrap();
+        let (last, end) = scan
+            .children(0, next.unwrap(), 2, ChildSort::scan_order())
+            .unwrap();
         assert_eq!(end, None);
         let nested = first
             .iter()
-            .chain(last)
+            .chain(last.iter())
             .filter_map(|&id| scan.node(id))
             .find(|node| node.kind == Kind::Directory)
             .unwrap();
         assert_eq!(nested.descendant_bytes, Some(5));
         assert_eq!(nested.child_count, 1);
-        assert!(scan.children(0, 8, 2).is_none());
-        assert!(scan.children(0, 0, 201).is_none());
+        assert!(scan.children(0, 8, 2, ChildSort::default()).is_none());
+        assert!(scan.children(0, 0, 201, ChildSort::default()).is_none());
+    }
+
+    #[test]
+    fn sorts_children_deterministically_across_pages_and_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("beta_dir")).unwrap();
+        fs::write(root.join("beta_dir/inner"), b"1234").unwrap(); // 4 B
+        fs::create_dir(root.join("Alpha_dir")).unwrap();
+        fs::write(root.join("Alpha_dir/inner"), b"1").unwrap(); // 1 B
+        fs::write(root.join("zeta.bin"), b"12345678").unwrap(); // 8 B
+        fs::write(root.join("alpha.txt"), b"12").unwrap(); // 2 B
+        fs::write(root.join("empty.txt"), []).unwrap(); // 0 B
+
+        let scan = scan(root, OPTIONS, &AtomicBool::new(false), |_| {}).unwrap();
+
+        // Default sort: Size descending, directories mixed with files
+        let (all_by_size, next) = scan.children(0, 0, 10, ChildSort::default()).unwrap();
+        assert_eq!(next, None);
+        let names: Vec<String> = all_by_size
+            .iter()
+            .map(|&id| scan.node(id).unwrap().name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "zeta.bin",
+                "beta_dir",
+                "alpha.txt",
+                "Alpha_dir",
+                "empty.txt"
+            ]
+        );
+
+        // Paginated sort must match unpaginated order identically
+        let mut paged = Vec::new();
+        let mut offset = Some(0);
+        while let Some(current) = offset {
+            let (page, next_offset) = scan.children(0, current, 2, ChildSort::default()).unwrap();
+            paged.extend(page);
+            offset = next_offset;
+        }
+        assert_eq!(paged, all_by_size);
+
+        // Directories first + Name ascending (case-insensitive)
+        let dir_name_sort = ChildSort {
+            field: SortField::Name,
+            direction: SortDirection::Asc,
+            directories_first: true,
+        };
+        let (by_dir_name, _) = scan.children(0, 0, 10, dir_name_sort).unwrap();
+        let names: Vec<String> = by_dir_name
+            .iter()
+            .map(|&id| scan.node(id).unwrap().name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Alpha_dir",
+                "beta_dir",
+                "alpha.txt",
+                "empty.txt",
+                "zeta.bin"
+            ]
+        );
+
+        // Kind ascending: directories before files, tie-broken by name ascending
+        let kind_sort = ChildSort {
+            field: SortField::Kind,
+            direction: SortDirection::Asc,
+            directories_first: false,
+        };
+        let (by_kind, _) = scan.children(0, 0, 10, kind_sort).unwrap();
+        assert_eq!(by_kind, by_dir_name);
+
+        // Size ascending
+        let size_asc = ChildSort {
+            field: SortField::Size,
+            direction: SortDirection::Asc,
+            directories_first: false,
+        };
+        let (by_size_asc, _) = scan.children(0, 0, 10, size_asc).unwrap();
+        let names: Vec<String> = by_size_asc
+            .iter()
+            .map(|&id| scan.node(id).unwrap().name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "empty.txt",
+                "Alpha_dir",
+                "alpha.txt",
+                "beta_dir",
+                "zeta.bin"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sorts_missing_sizes_last_regardless_of_direction() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("small"), b"1").unwrap();
+        fs::write(root.join("large"), b"12345").unwrap();
+        symlink(root.join("missing-target"), root.join("broken_link")).unwrap();
+
+        let scan = scan(root, OPTIONS, &AtomicBool::new(false), |_| {}).unwrap();
+        let (desc, _) = scan
+            .children(
+                0,
+                0,
+                10,
+                ChildSort {
+                    field: SortField::Size,
+                    direction: SortDirection::Desc,
+                    directories_first: false,
+                },
+            )
+            .unwrap();
+        let desc_names: Vec<_> = desc.iter().map(|&id| scan.node(id).unwrap().name).collect();
+        assert_eq!(desc_names, vec!["large", "small", "broken_link"]);
+
+        let (asc, _) = scan
+            .children(
+                0,
+                0,
+                10,
+                ChildSort {
+                    field: SortField::Size,
+                    direction: SortDirection::Asc,
+                    directories_first: false,
+                },
+            )
+            .unwrap();
+        let asc_names: Vec<_> = asc.iter().map(|&id| scan.node(id).unwrap().name).collect();
+        assert_eq!(asc_names, vec!["small", "large", "broken_link"]);
     }
 
     #[test]
@@ -518,11 +1144,11 @@ mod tests {
         symlink(root, root.join("loop")).unwrap();
 
         let scan = scan(root, OPTIONS, &AtomicBool::new(false), |_| {}).unwrap();
-        let entries = scan.children(0, 0, 10).unwrap().0;
+        let entries = scan.children(0, 0, 10, ChildSort::scan_order()).unwrap().0;
         assert_eq!(entries.len(), 2);
         assert!(entries
             .iter()
-            .any(|&id| scan.node(id).unwrap().native_path == path));
+            .any(|&id| scan.native_path(id).as_deref() == Some(path.as_path())));
         assert!(entries
             .iter()
             .any(|&id| scan.node(id).unwrap().kind == Kind::Symlink));
@@ -565,7 +1191,10 @@ mod tests {
 
         assert_eq!(scan.progress.excluded, 1);
         assert_eq!(scan.node(0).unwrap().descendant_bytes, Some(0));
-        assert_eq!(scan.children(0, 0, 1), Some((&[][..], None)));
+        assert_eq!(
+            scan.children(0, 0, 1, ChildSort::default()),
+            Some((Vec::new(), None))
+        );
     }
 
     #[cfg(unix)]

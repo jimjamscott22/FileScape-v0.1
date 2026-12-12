@@ -1,5 +1,16 @@
 import { useEffect, useState } from "react";
-import { demoMode, explorer, type Node, type Page, type Root, type ScanOptions, type Status } from "./explorer-api";
+import {
+  defaultSort,
+  demoMode,
+  explorer,
+  type ChildSort,
+  type Node,
+  type Page,
+  type Root,
+  type ScanOptions,
+  type SortField,
+  type Status,
+} from "./explorer-api";
 
 const pageSize = 100;
 const number = new Intl.NumberFormat();
@@ -168,6 +179,7 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
   const [trail, setTrail] = useState<Node[]>([]);
   const [position, setPosition] = useState(0);
   const [history, setHistory] = useState<Node[][]>([]);
+  const [sort, setSort] = useState<ChildSort>(defaultSort);
   const [problem, setProblem] = useState("");
 
   useEffect(() => {
@@ -205,13 +217,28 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
         ))}
       </nav>
       {problem && <p className="alert" role="alert">{problem}</p>}
-      {folder && <Folder key={folder.id} scanId={scanId} folder={folder} trail={trail} navigate={navigate} />}
+      {folder && (
+        <Folder
+          key={folder.id}
+          scanId={scanId}
+          folder={folder}
+          trail={trail}
+          sort={sort}
+          onSortChange={setSort}
+          navigate={navigate}
+        />
+      )}
     </main>
   );
 }
 
-function Folder({ scanId, folder, trail, navigate }: {
-  scanId: string; folder: Node; trail: Node[]; navigate: (trail: Node[]) => void;
+function Folder({ scanId, folder, trail, sort, onSortChange, navigate }: {
+  scanId: string;
+  folder: Node;
+  trail: Node[];
+  sort: ChildSort;
+  onSortChange: (sort: ChildSort) => void;
+  navigate: (trail: Node[]) => void;
 }) {
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<Page | null>(null);
@@ -220,16 +247,42 @@ function Folder({ scanId, folder, trail, navigate }: {
 
   useEffect(() => {
     let active = true;
-    explorer.children(scanId, folder.id, offset, pageSize).then((result) => {
+    explorer.children(scanId, folder.id, offset, pageSize, sort).then((result) => {
       if (active) setPage(result);
     }, (error) => { if (active) setProblem(errorText(error)); });
     return () => { active = false; };
-  }, [scanId, folder.id, offset]);
+  }, [scanId, folder.id, offset, sort]);
 
   function changePage(next: number) {
     setPage(null);
     setProblem("");
     setOffset(next);
+  }
+
+  function updateSort(next: ChildSort) {
+    setPage(null);
+    setProblem("");
+    setOffset(0);
+    onSortChange(next);
+  }
+
+  function toggleField(field: SortField) {
+    if (sort.field === field) {
+      updateSort({ ...sort, direction: sort.direction === "asc" ? "desc" : "asc" });
+      return;
+    }
+    const defaultDirection = field === "size" || field === "modified" ? "desc" : "asc";
+    updateSort({ ...sort, field, direction: defaultDirection });
+  }
+
+  function ariaSort(field: SortField): "ascending" | "descending" | "none" {
+    if (sort.field !== field) return "none";
+    return sort.direction === "asc" ? "ascending" : "descending";
+  }
+
+  function sortIndicator(field: SortField) {
+    if (sort.field !== field) return null;
+    return <span aria-hidden="true"> {sort.direction === "asc" ? "↑" : "↓"}</span>;
   }
 
   return (
@@ -247,17 +300,50 @@ function Folder({ scanId, folder, trail, navigate }: {
         ))}</ul>
       </aside>
       <section className="contents" aria-labelledby="folder">
-        <h1 id="folder">{folder.name}</h1>
+        <div className="contents-header">
+          <h1 id="folder">{folder.name}</h1>
+          <label className="sort-toggle">
+            <input
+              type="checkbox"
+              checked={sort.directoriesFirst}
+              onChange={(event) => updateSort({ ...sort, directoriesFirst: event.target.checked })}
+            />
+            Folders first
+          </label>
+        </div>
         {folder.partial && <p>Partial results · totals reflect observed entries.</p>}
         {problem ? <p className="alert" role="alert">{problem}</p> : !page ? <p>Loading entries…</p> :
           page.items.length === 0 ? <p>{folder.partial ? "No entries were indexed here." : "No entries in this view."}</p> :
           <div className="table-scroll"><table>
-            <thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Logical size</th><th scope="col">Open</th></tr></thead>
+            <thead><tr>
+              <th scope="col" aria-sort={ariaSort("name")}>
+                <button type="button" className="sort-header" onClick={() => toggleField("name")}>
+                  Name{sortIndicator("name")}
+                </button>
+              </th>
+              <th scope="col" aria-sort={ariaSort("kind")}>
+                <button type="button" className="sort-header" onClick={() => toggleField("kind")}>
+                  Kind{sortIndicator("kind")}
+                </button>
+              </th>
+              <th scope="col" aria-sort={ariaSort("size")}>
+                <button type="button" className="sort-header" onClick={() => toggleField("size")}>
+                  Logical size{sortIndicator("size")}
+                </button>
+              </th>
+              <th scope="col" aria-sort={ariaSort("modified")}>
+                <button type="button" className="sort-header" onClick={() => toggleField("modified")}>
+                  Modified{sortIndicator("modified")}
+                </button>
+              </th>
+              <th scope="col">Open</th>
+            </tr></thead>
             <tbody>{page.items.map((entry) => (
               <tr key={entry.id} onDoubleClick={entry.kind === "directory" ? () => navigate([...trail, entry]) : undefined}>
                 <td><button className="entry" aria-pressed={selected.id === entry.id} onClick={() => setSelected(entry)}>{entry.name}</button></td>
                 <td>{entry.kind}</td>
                 <td>{entry.partial && "≥ "}{bytes(entry.descendantBytes ?? entry.logicalBytes)}</td>
+                <td className="timestamp">{timestamp(entry.modifiedSeconds)}</td>
                 <td>{entry.kind === "directory" && <button aria-label={`Enter ${entry.name}`}
                   onClick={() => navigate([...trail, entry])}>Enter</button>}</td>
               </tr>

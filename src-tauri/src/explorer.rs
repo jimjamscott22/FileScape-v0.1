@@ -1,4 +1,4 @@
-use filescape_core::{scan, Node, Options, Progress, Scan, ScanError};
+use filescape_core::{scan, ChildSort, Node, Options, Progress, Scan, ScanError};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -89,7 +89,7 @@ pub struct Status {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
-    items: Vec<serde_json::Value>,
+    items: Vec<Node>,
     next_offset: Option<usize>,
 }
 
@@ -162,6 +162,8 @@ pub fn start_scan(
         .name("filescape-scan".into())
         .spawn(move || {
             let mut last = Instant::now();
+            let mut ticks = 0usize;
+            let mut last_errors = 0usize;
             let result = scan(
                 &path,
                 Options {
@@ -171,8 +173,13 @@ pub fn start_scan(
                 },
                 &worker.cancel,
                 |progress| {
-                    if last.elapsed() >= Duration::from_millis(75) {
+                    ticks += 1;
+                    let error_changed = progress.errors != last_errors;
+                    if (ticks <= 16 || ticks & 63 == 0 || error_changed)
+                        && last.elapsed() >= Duration::from_millis(75)
+                    {
                         lock(&worker.update).progress = progress;
+                        last_errors = progress.errors;
                         last = Instant::now();
                     }
                 },
@@ -244,10 +251,6 @@ fn with_index<T>(
     read(index)
 }
 
-fn dto(node: &Node) -> Result<serde_json::Value, RequestError> {
-    serde_json::to_value(node).map_err(|_| RequestError::InvalidNodeOrPage)
-}
-
 #[tauri::command]
 pub fn get_children(
     explorer: State<'_, Explorer>,
@@ -255,15 +258,16 @@ pub fn get_children(
     node_id: usize,
     offset: usize,
     limit: usize,
+    sort: Option<ChildSort>,
 ) -> Result<Page, RequestError> {
     with_index(&explorer, &scan_id, |index| {
         let (ids, next_offset) = index
-            .children(node_id, offset, limit)
+            .children(node_id, offset, limit, sort.unwrap_or_default())
             .ok_or(RequestError::InvalidNodeOrPage)?;
         let items = ids
-            .iter()
-            .map(|id| dto(index.node(*id).expect("indexed child")))
-            .collect::<Result<_, _>>()?;
+            .into_iter()
+            .map(|id| index.node(id).expect("indexed child"))
+            .collect();
         Ok(Page { items, next_offset })
     })
 }
@@ -273,8 +277,8 @@ pub fn get_node_details(
     explorer: State<'_, Explorer>,
     scan_id: String,
     node_id: usize,
-) -> Result<serde_json::Value, RequestError> {
+) -> Result<Node, RequestError> {
     with_index(&explorer, &scan_id, |index| {
-        dto(index.node(node_id).ok_or(RequestError::InvalidNodeOrPage)?)
+        index.node(node_id).ok_or(RequestError::InvalidNodeOrPage)
     })
 }

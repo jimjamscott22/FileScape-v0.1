@@ -7,20 +7,20 @@ The Cargo workspace contains an independently testable Rust core and the Tauri d
 1. The OS folder picker gives the desktop host a native path. The host keeps that path in Rust and gives the UI a one-use root token and a display string.
 2. The host starts one blocking worker for the selected folder. The worker holds at most one directory iterator at a time and checks for cancellation between entries. The scan index doubles as the traversal queue.
 3. The UI polls progress by scan ID. The host publishes counters at most about every 75 milliseconds and retains the terminal result. Polling avoids queued progress events and lets the UI ignore responses from a replaced scan. The list and inspector become available after completion or cancellation.
-4. The in-memory index serves one page at a time through scan-local node IDs. The children command accepts limits from 1 to 200 and uses directory enumeration order. Missing entries and invalid pages return typed errors. A successful start replaces the previous index.
+4. The in-memory index stores compact fixed-width node records, an arena of raw entry names, and contiguous BFS child ranges per directory. It serves one page at a time through scan-local node IDs with deterministic Rust-side sorting (`size`, `name`, `kind`, `modified`, or `scanOrder`, plus optional directories-first ordering) using `O(N)` partial selection per page (`limit` from 1 to 200). Missing entries and invalid pages return typed errors. A successful start replaces the previous index.
 
 ## Filesystem semantics
 
 - Scans use link metadata, never open file contents, and exclude symlinks and Windows reparse points from descent. Unix scans can stay on the root device using device IDs. Unix bind mounts on the same device are outside that detection. On Windows the reparse check is the current mount and junction safeguard. A scan of Linux `/` excludes `/proc`, `/sys`, and `/dev`.
 - Hidden entries are included by default. Exact-name exclusions match case-sensitively across the scan. Excluded directories prune their descendants. Exclusion counts track skipped entries or subtree roots that traversal encounters.
 - Logical totals sum regular-file sizes per path. This counts each hard link separately. Unix allocated bytes come from reported 512-byte blocks and are shown per file. Windows allocated bytes and file identity are currently unavailable. The inspector displays Unix device and inode identity and Unix permission bits. Windows shows the read-only attribute.
-- Rust retains native paths. Display strings can lose information for non-UTF-8 names. Copying in the inspector copies the displayed path. Byte values cross IPC as decimal strings and are formatted with `BigInt`. Node IDs are in-memory vector indexes and are valid only for their scan.
+- Rust retains native paths by storing the selected root path once and reconstructing lossless `PathBuf` values on demand from parent links and the raw name arena. Display strings can lose information for non-UTF-8 names. Copying in the inspector copies the displayed path. Byte values cross IPC as decimal strings and are formatted with `BigInt`. Node IDs are in-memory vector indexes and are valid only for their scan.
 - Directory totals are separate from file sizes. Failed reads and canceled branches are marked partial and propagate to ancestors. Overflows saturate at the supported maximum and mark totals partial. Excluded hidden or named entries are outside the selected scope.
 - Scans observe a live filesystem. Entries may change between metadata lookup and directory enumeration. The scanner rechecks directories before opening them, but pathname-based traversal cannot make concurrent renames or link substitutions atomic. The index is kept in memory and grows with the number of entries.
 
 ## Phase boundary
 
-Phase 1 includes folder selection, scan options and progress, a paginated directory list and table, breadcrumb and history navigation, an inspector, and the browser demo. The directory list follows the current folder and its ancestor path. Automatic recents, persistent panel preferences, and opening or revealing entries are outside this pass.
+Phase 1 includes folder selection, scan options and progress, a paginated and sortable directory list and table, breadcrumb and history navigation, an inspector, and the browser demo. The directory list follows the current folder and its ancestor path. Automatic recents, persistent panel preferences, and opening or revealing entries are outside this pass.
 
 CI checks Linux and Windows compilation and runs the browser flow on Linux. Browser tests exercise the demo adapter.
 
