@@ -1,14 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type KeyboardEvent } from "react";
+import { ExplorerPanes } from "./pane-splitter";
+import { bytes, compactBytes } from "./format-bytes";
+import { StorageMap } from "./storage-map";
 import {
   defaultSort,
   demoMode,
   directorySort,
   explorer,
   type ChildSort,
+  type IndexedQuery,
   type Node,
   type Page,
+  type QueryPage,
   type Root,
   type ScanOptions,
+  type SearchQuery,
   type SortField,
   type Status,
 } from "./explorer-api";
@@ -16,7 +22,11 @@ import {
 const pageSize = 100;
 const directoryPageSize = 100;
 const number = new Intl.NumberFormat();
+const fractions = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+const initialOptions: ScanOptions = { includeHidden: true, stayOnFilesystem: true, excludedNames: [] };
+const exclusionPresets = [".git", "node_modules", "target"];
+type Theme = "system" | "light" | "dark";
 const errors: Record<string, string> = {
   permissionDenied: "Permission denied",
   missing: "Entry disappeared or could not be found",
@@ -31,6 +41,7 @@ const errors: Record<string, string> = {
   unknownScan: "This scan is no longer active",
   notReady: "The scan index is still being prepared",
   invalidNodeOrPage: "This entry or page is unavailable",
+  invalidMinimumBytes: "Enter a whole number of bytes from 0 to 18,446,744,073,709,551,615",
 };
 
 function errorText(error: unknown) {
@@ -38,8 +49,8 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : "An unexpected error occurred";
 }
 
-function bytes(value: string | null) {
-  return value === null ? "Unavailable" : number.format(BigInt(value)) + " B";
+function exclusionNames(text: string) {
+  return text.split("\n").map((name) => name.trim()).filter(Boolean);
 }
 
 function timestamp(seconds: string | null) {
@@ -50,13 +61,19 @@ function timestamp(seconds: string | null) {
 
 export function App() {
   const [root, setRoot] = useState<Root | null>(null);
-  const [options, setOptions] = useState<ScanOptions>({ includeHidden: true, stayOnFilesystem: true, excludedNames: [] });
+  const [options, setOptions] = useState(initialOptions);
+  const lastOptions = useRef(initialOptions);
   const [excludedText, setExcludedText] = useState("");
   const [scanId, setScanId] = useState<string | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
+  const [displayed, setDisplayed] = useState<{ id: string; status: Status } | null>(null);
   const [busy, setBusy] = useState(false);
   const [canceling, setCanceling] = useState(false);
   const [problem, setProblem] = useState("");
+  const [theme, setTheme] = useState<Theme>(() => {
+    const saved = localStorage.getItem("filescape-theme");
+    return saved === "light" || saved === "dark" ? saved : "system";
+  });
   const scanning = scanId !== null && (status === null || status.phase === "scanning");
 
   useEffect(() => {
@@ -69,6 +86,10 @@ export function App() {
         const current = await explorer.status(id);
         if (!active) return;
         setStatus(current);
+        if (current.rootId !== null) {
+          setDisplayed((previous) => current.phase === "completed" || (current.phase === "canceled" && !previous)
+            ? { id, status: current } : previous);
+        }
         setProblem("");
         if (current.phase === "scanning") timeout = setTimeout(poll, 150);
       } catch (error) {
@@ -81,11 +102,11 @@ export function App() {
     return () => { active = false; clearTimeout(timeout); };
   }, [scanId]);
 
-  async function choose() {
+  async function choose(rescan = false) {
     setBusy(true);
     setProblem("");
     try {
-      const selected = await explorer.choose();
+      const selected = rescan && displayed ? await explorer.prepareRescan(displayed.id) : await explorer.choose();
       if (selected) setRoot(selected);
     } catch (error) {
       setProblem(errorText(error));
@@ -94,12 +115,21 @@ export function App() {
     }
   }
 
+  function dismiss() {
+    setRoot(null);
+    setProblem("");
+    setOptions(lastOptions.current);
+    setExcludedText(lastOptions.current.excludedNames.join("\n"));
+  }
+
   async function start() {
     if (!root) return;
     setBusy(true);
     setProblem("");
     try {
-      const id = await explorer.start(root.token, { ...options, excludedNames: excludedText.split("\n").map((name) => name.trim()).filter(Boolean) });
+      const submitted = { ...options, excludedNames: exclusionNames(excludedText) };
+      const id = await explorer.start(root.token, submitted);
+      lastOptions.current = submitted;
       setRoot(null);
       setStatus(null);
       setCanceling(false);
@@ -123,15 +153,30 @@ export function App() {
   }
 
   const phase = status?.phase;
-  const hasIndex = scanId !== null && status?.rootId != null;
+  const showingPrevious = displayed !== null && displayed.id !== scanId;
+  const excluded = exclusionNames(excludedText);
 
   return (
-    <div className="app">
+    <div className="app" data-theme={theme}>
       <header className="toolbar">
         <div className="brand">FileScape{demoMode && <span className="demo">Browser demo</span>}</div>
-        <button className="primary" disabled={busy || scanning} onClick={choose}>
-          {demoMode ? "Choose demo folder" : "Choose folder"}
-        </button>
+        <div className="toolbar-actions">
+          <label className="theme">Theme <select value={theme} onChange={(event) => {
+            const next = event.target.value as Theme;
+            setTheme(next);
+            localStorage.setItem("filescape-theme", next);
+          }}>
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select></label>
+          {showingPrevious && scanning ? (
+            <button disabled={canceling} onClick={cancel}>{canceling ? "Canceling…" : "Cancel scan"}</button>
+          ) : displayed && <button disabled={busy} onClick={() => void choose(true)}>Re-scan current root</button>}
+          <button className="primary" disabled={busy || scanning} onClick={() => void choose()}>
+            {demoMode ? "Choose demo folder" : "Choose folder"}
+          </button>
+        </div>
       </header>
       {problem && <p className="alert" role="alert">{problem}</p>}
       {root && (
@@ -144,10 +189,17 @@ export function App() {
             setOptions({ ...options, stayOnFilesystem: event.target.checked })} /> Stay on this filesystem</label>
           <label className="exclusions">Exclude names (one per line)<textarea rows={2} value={excludedText}
             onChange={(event) => setExcludedText(event.target.value)} /></label>
+          <div className="exclusion-presets" role="group" aria-label="Quick exclusions">
+            {exclusionPresets.map((name) => <button key={name} type="button" aria-pressed={excluded.includes(name)} onClick={() => {
+              const next = excluded.includes(name) ? excluded.filter((item) => item !== name) : [...excluded, name];
+              setExcludedText(next.join("\n"));
+            }}>{name}</button>)}
+          </div>
+          <button disabled={busy} onClick={dismiss}>Dismiss</button>
           <button className="primary" disabled={busy} onClick={start}>Start scan</button>
         </section>
       )}
-      {hasIndex ? <Browser key={scanId} scanId={scanId} rootId={status.rootId!} /> : (
+      {displayed ? <Browser key={displayed.id} scanId={displayed.id} rootId={displayed.status.rootId!} excluded={displayed.status.progress.excluded} /> : (
         <main className="welcome">
           <h1>{scanning ? "Scanning folder" : phase === "failed" ? "Scan failed" : "Explore your files"}</h1>
           <p>{scanning
@@ -162,13 +214,14 @@ export function App() {
       )}
       <footer className="status">
         <span role="status">{phase === "completed" ? (status?.progress.errors ? "Completed with errors" : "Completed")
-          : phase === "canceled" ? "Canceled · partial results"
-          : phase === "failed" ? "Failed"
-          : scanning ? (canceling ? "Canceling" : "Scanning") : "Ready"}</span>
+          : phase === "canceled" ? (showingPrevious ? "Canceled · showing previous scan" : "Canceled · partial results")
+          : phase === "failed" ? (showingPrevious ? "Scan failed · showing previous scan" : "Failed")
+          : scanning ? (canceling ? "Canceling" : showingPrevious ? "Scanning · showing previous scan" : "Scanning") : "Ready"}</span>
+        {showingPrevious && phase === "failed" && <span role="alert">{errorText(status?.error)}</span>}
         {status && <>
           <span>{number.format(status.progress.entries)} entries</span>
           <span>{bytes(status.progress.logicalBytes)} observed</span>
-          <span>{number.format(status.progress.errors)} errors{status.progress.lastError && ` · ${errorText(status.progress.lastError)}`}</span>
+          <span>{number.format(status.progress.errors)} {status.progress.errors === 1 ? "error" : "errors"}{status.progress.lastError && ` · ${errorText(status.progress.lastError)}`}</span>
           <span>{number.format(status.progress.excluded)} excluded</span>
           <span>{(status.elapsedMs / 1000).toFixed(1)} s</span>
         </>}
@@ -177,13 +230,17 @@ export function App() {
   );
 }
 
-function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
+function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number; excluded: number }) {
   const [trail, setTrail] = useState<Node[]>([]);
   const [position, setPosition] = useState(0);
   const [history, setHistory] = useState<Node[][]>([]);
   const [sort, setSort] = useState<ChildSort>(defaultSort);
   const [selected, setSelected] = useState<Node | null>(null);
+  const [view, setView] = useState<IndexedQuery["mode"] | null>(null);
+  const [mapOpen, setMapOpen] = useState(false);
   const [problem, setProblem] = useState("");
+  const workspace = useRef<HTMLElement>(null);
+  const focusFolder = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -197,10 +254,11 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
     return () => { active = false; };
   }, [scanId, rootId]);
 
-  function navigate(next: Node[]) {
+  function navigate(next: Node[], entry?: Node) {
     const target = next.at(-1);
     if (!target) return;
-    setSelected(target);
+    setView(null);
+    setSelected(entry ?? target);
     if (target.id === trail.at(-1)?.id) return;
     setHistory([...history.slice(0, position + 1), next]);
     setPosition(position + 1);
@@ -209,6 +267,8 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
 
   function move(step: number) {
     const next = history[position + step];
+    if (!next) return;
+    setView(null);
     setTrail(next);
     setPosition(position + step);
     setSelected(next.at(-1) ?? null);
@@ -217,26 +277,84 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
   const rootNode = trail[0];
   const folder = trail.at(-1);
   const inspected = selected ?? folder;
+
+  useEffect(() => {
+    if (!view && focusFolder.current) {
+      workspace.current?.querySelector<HTMLElement>("#folder")?.focus();
+      focusFolder.current = false;
+    }
+  }, [folder?.id, view]);
+
+  const handleShortcut = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    const target = event.target;
+    if (!folder || event.defaultPrevented || event.ctrlKey || event.metaKey || event.isComposing ||
+      (target instanceof Element && (target.closest("input, textarea, select, [contenteditable]") ||
+       (target !== document.body && !workspace.current?.contains(target))))) return;
+    if (event.key === "/" && !event.altKey) {
+      event.preventDefault();
+      if (view === "search") workspace.current?.querySelector<HTMLInputElement>('input[name="name"]')?.focus();
+      else setView("search");
+    } else if (event.altKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      const step = event.key === "ArrowLeft" ? -1 : 1;
+      if (history[position + step]) {
+        focusFolder.current = true;
+        move(step);
+      }
+    } else if (event.key === "Backspace" && !event.altKey && trail.length > 1) {
+      event.preventDefault();
+      focusFolder.current = true;
+      navigate(trail.slice(0, -1));
+    }
+  });
+
+  useEffect(() => {
+    const listener = (event: globalThis.KeyboardEvent) => handleShortcut(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
   return (
-    <main className="workspace">
+    <main className="workspace" ref={workspace}>
       <nav className="navigation" aria-label="Folder navigation">
         <button disabled={position === 0} onClick={() => move(-1)}>Back</button>
         <button disabled={position + 1 >= history.length} onClick={() => move(1)}>Forward</button>
-        {trail.map((item, index) => (
-          <button key={item.id} aria-current={index === trail.length - 1 ? "location" : undefined}
-            onClick={() => navigate(trail.slice(0, index + 1))}>{item.name}</button>
-        ))}
+        <button disabled={trail.length < 2} onClick={() => navigate(trail.slice(0, -1))}>Up one level</button>
+        <ol className="breadcrumbs" aria-label="Folder path">
+          {trail.map((item, index) => (
+            <li key={item.id}>
+              {index > 0 && <span aria-hidden="true">›</span>}
+              <button aria-current={index === trail.length - 1 ? "location" : undefined}
+                onClick={() => navigate(trail.slice(0, index + 1))}>{item.name}</button>
+            </li>
+          ))}
+        </ol>
+        <div className="query-actions" role="group" aria-label="Scan queries">
+          <button disabled={!folder} aria-pressed={view === "search"}
+            onClick={() => setView(view === "search" ? null : "search")}>Search scan</button>
+          <button disabled={!folder} aria-pressed={view === "diagnostics"}
+            onClick={() => setView(view === "diagnostics" ? null : "diagnostics")}>Errors &amp; skipped</button>
+        </div>
       </nav>
       {problem && <p className="alert" role="alert">{problem}</p>}
       {rootNode && folder && inspected && (
-        <div className="explorer">
-          <DirectoryTree
+        <ExplorerPanes
+          tree={<DirectoryTree
             scanId={scanId}
             root={rootNode}
             trail={trail}
+            selected={inspected}
             onNavigate={navigate}
-          />
-          <Folder
+          />}
+          contents={view ? <ScanQueryPanel
+            key={view}
+            mode={view}
+            scanId={scanId}
+            excluded={excluded}
+            selected={inspected}
+            onSelect={setSelected}
+            navigate={navigate}
+          /> : <Folder
             key={`folder-${folder.id}`}
             scanId={scanId}
             folder={folder}
@@ -246,12 +364,140 @@ function Browser({ scanId, rootId }: { scanId: string; rootId: number }) {
             selected={inspected}
             onSelect={setSelected}
             navigate={navigate}
-          />
-          <Inspector key={`inspector-${inspected.id}`} entry={inspected} />
-        </div>
+            onKeyboardNavigate={(next) => { focusFolder.current = true; navigate(next); }}
+            mapOpen={mapOpen}
+            toggleMap={() => setMapOpen((open) => !open)}
+          />}
+          inspector={<Inspector key={`inspector-${inspected.id}`} entry={inspected} />}
+        />
       )}
     </main>
   );
+}
+
+const diagnostics: IndexedQuery = { mode: "diagnostics" };
+
+type QueryActions = {
+  scanId: string;
+  selected: Node;
+  onSelect: (entry: Node) => void;
+  navigate: (trail: Node[], entry: Node) => void;
+};
+
+function ScanQueryPanel({ mode, excluded, ...actions }: QueryActions & {
+  mode: IndexedQuery["mode"];
+  excluded: number;
+}) {
+  const [search, setSearch] = useState<{ query: SearchQuery; attempt: number } | null>(null);
+  const [problem, setProblem] = useState("");
+  const activeQuery = mode === "diagnostics" ? diagnostics : search?.query;
+
+  return (
+    <section className="contents" aria-labelledby="scan-query">
+      <h1 id="scan-query">{mode === "diagnostics" ? "Errors & skipped" : "Search this scan"}</h1>
+      {mode === "search" ? (
+        <form className="query-form" aria-label="Search filters" onSubmit={(event) => {
+          event.preventDefault();
+          const fields = new FormData(event.currentTarget);
+          const minimumBytes = String(fields.get("minimumBytes") ?? "").trim();
+          if (minimumBytes && (!/^\d{1,20}$/.test(minimumBytes) || BigInt(minimumBytes) > 18446744073709551615n)) {
+            setProblem(errorText("invalidMinimumBytes"));
+            return;
+          }
+          setProblem("");
+          const query: SearchQuery = {
+            mode: "search",
+            name: String(fields.get("name") ?? ""),
+            extension: String(fields.get("extension") ?? "").trim().replace(/^\./, ""),
+            kind: (fields.get("kind") || null) as Node["kind"] | null,
+            minimumBytes: minimumBytes || null,
+          };
+          setSearch((previous) => ({ query, attempt: (previous?.attempt ?? 0) + 1 }));
+        }}>
+          <label>Name contains<input name="name" type="search" autoFocus /></label>
+          <label>Extension<input name="extension" type="text" placeholder="e.g. csv" /></label>
+          <label>Kind<select name="kind">
+            <option value="">Any kind</option>
+            <option value="directory">Directory</option>
+            <option value="file">File</option>
+            <option value="symlink">Symbolic link</option>
+            <option value="special">Special</option>
+          </select></label>
+          <label>Minimum file bytes<input name="minimumBytes" inputMode="numeric" /></label>
+          <button className="primary" type="submit">Search</button>
+        </form>
+      ) : <p>{number.format(excluded)} excluded by scan rules. The list shows indexed errors and partial folders.</p>}
+      {problem && <p className="alert" role="alert">{problem}</p>}
+      {activeQuery && <IndexResults key={search?.attempt} {...actions} query={activeQuery} />}
+    </section>
+  );
+}
+
+function IndexResults({ scanId, selected, onSelect, navigate, query }: QueryActions & { query: IndexedQuery }) {
+  const [cursors, setCursors] = useState([0]);
+  const [page, setPage] = useState<QueryPage | null>(null);
+  const [problem, setProblem] = useState("");
+  const [opening, setOpening] = useState(false);
+  const jump = useRef<AbortController | null>(null);
+  const cursor = cursors.at(-1)!;
+
+  useEffect(() => {
+    let active = true;
+    explorer.query(scanId, query, cursor, pageSize).then((result) => {
+      if (active) setPage(result);
+    }, (error) => { if (active) setProblem(errorText(error)); });
+    return () => { active = false; };
+  }, [scanId, query, cursor]);
+
+  useEffect(() => () => jump.current?.abort(), []);
+
+  function changePage(next: number[]) {
+    setPage(null);
+    setProblem("");
+    setCursors(next);
+  }
+
+  async function openLocation(entry: Node) {
+    const directoryId = entry.kind === "directory" ? entry.id : entry.parentId;
+    if (directoryId === null) return;
+    const request = new AbortController();
+    jump.current = request;
+    setOpening(true);
+    setProblem("");
+    try {
+      const trail = await explorer.directoryTrail(scanId, directoryId);
+      if (!request.signal.aborted) navigate(trail, entry);
+    } catch (error) {
+      if (!request.signal.aborted) setProblem(errorText(error));
+    } finally {
+      if (!request.signal.aborted) setOpening(false);
+    }
+  }
+
+  return <>
+    {problem && <p className="alert" role="alert">{problem}</p>}
+    {!page ? (!problem && <p role="status">Loading results…</p>) : page.items.length === 0 ? (
+      <p role="status">{query.mode === "search" ? "No indexed entries match these filters." : "No indexed errors or partial folders."}</p>
+    ) : (
+      <ul className="query-results" aria-label={query.mode === "search" ? "Search results" : "Scan diagnostics"}>
+        {page.items.map((entry) => <li key={entry.id}>
+          <div className="query-result">
+            <button className="entry" aria-pressed={selected.id === entry.id} onClick={() => onSelect(entry)}>{entry.name}</button>
+            <button disabled={opening} aria-label={`Go to location of ${entry.name}`} onClick={() => void openLocation(entry)}>Go to location</button>
+          </div>
+          <p className="path">{entry.path}</p>
+          {query.mode === "diagnostics" && <p>{entry.error ? errorText(entry.error) : "Partial folder"}</p>}
+        </li>)}
+      </ul>
+    )}
+    {(cursors.length > 1 || page?.nextCursor != null) && <nav className="pagination" aria-label="Result pages">
+      <button disabled={opening || cursors.length === 1} onClick={() => changePage(cursors.slice(0, -1))}>Previous</button>
+      <span>Page {cursors.length}</span>
+      <button disabled={opening || page?.nextCursor == null} onClick={() => {
+        if (page?.nextCursor != null) changePage([...cursors, page.nextCursor]);
+      }}>Next</button>
+    </nav>}
+  </>;
 }
 
 type DirectoryBranch = {
@@ -261,10 +507,11 @@ type DirectoryBranch = {
   error: string;
 };
 
-function DirectoryTree({ scanId, root, trail, onNavigate }: {
+function DirectoryTree({ scanId, root, trail, selected, onNavigate }: {
   scanId: string;
   root: Node;
   trail: Node[];
+  selected: Node;
   onNavigate: (trail: Node[]) => void;
 }) {
   const [expanded, setExpanded] = useState<Record<number, boolean>>(() => ({ [root.id]: true }));
@@ -365,7 +612,8 @@ function DirectoryTree({ scanId, root, trail, onNavigate }: {
   function renderNode(node: Node, nodeTrail: Node[]) {
     const isExpanded = Boolean(expanded[node.id]);
     const branch = branches[node.id];
-    const activeChild = trailChildByParent.get(node.id);
+    const activeChild = trailChildByParent.get(node.id)
+      ?? (selected.kind === "directory" && selected.parentId === node.id ? selected : undefined);
     const loadedItems = branch?.items ?? [];
     const visibleChildren = activeChild && !loadedItems.some((item) => item.id === activeChild.id)
       ? [...loadedItems, activeChild]
@@ -391,6 +639,7 @@ function DirectoryTree({ scanId, root, trail, onNavigate }: {
             type="button"
             className="entry"
             aria-current={currentFolderId === node.id ? "location" : undefined}
+            data-selected={selected.id === node.id && currentFolderId !== node.id}
             onClick={() => onNavigate(nodeTrail)}
           >
             {node.name}
@@ -419,14 +668,14 @@ function DirectoryTree({ scanId, root, trail, onNavigate }: {
   }
 
   return (
-    <aside className="directories" aria-label="Directory tree">
+    <aside className="directories" id="directory-tree" aria-label="Directory tree">
       <h2>Directories</h2>
       <ul className="tree tree-root">{renderNode(root, [root])}</ul>
     </aside>
   );
 }
 
-function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect, navigate }: {
+function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect, navigate, onKeyboardNavigate, mapOpen, toggleMap }: {
   scanId: string;
   folder: Node;
   trail: Node[];
@@ -435,30 +684,50 @@ function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect,
   selected: Node;
   onSelect: (entry: Node) => void;
   navigate: (trail: Node[]) => void;
+  onKeyboardNavigate: (trail: Node[]) => void;
+  mapOpen: boolean;
+  toggleMap: () => void;
 }) {
-  const [offset, setOffset] = useState(0);
+  const [request, setRequest] = useState<{ offset: number; revealId?: number }>({ offset: 0 });
   const [page, setPage] = useState<Page | null>(null);
   const [problem, setProblem] = useState("");
+  const tableScroll = useRef<HTMLDivElement>(null);
+  const offset = page?.offset ?? request.offset;
 
   useEffect(() => {
     let active = true;
-    explorer.children(scanId, folder.id, offset, pageSize, sort).then((result) => {
+    explorer.children(scanId, folder.id, request.offset, pageSize, sort, request.revealId).then((result) => {
       if (active) setPage(result);
     }, (error) => { if (active) setProblem(errorText(error)); });
     return () => { active = false; };
-  }, [scanId, folder.id, offset, sort]);
+  }, [scanId, folder.id, request, sort]);
+
+  useEffect(() => {
+    if (page && request.revealId !== undefined) revealTableRow(tableScroll.current, request.revealId);
+  }, [page, request.revealId]);
 
   function changePage(next: number) {
     setPage(null);
     setProblem("");
-    setOffset(next);
+    setRequest({ offset: next });
   }
 
   function updateSort(next: ChildSort) {
     setPage(null);
     setProblem("");
-    setOffset(0);
+    setRequest({ offset: 0 });
     onSortChange(next);
+  }
+
+  function selectFromMap(entry: Node) {
+    onSelect(entry);
+    if (page?.items.some(({ id }) => id === entry.id)) {
+      revealTableRow(tableScroll.current, entry.id);
+      return;
+    }
+    setPage(null);
+    setProblem("");
+    setRequest({ offset, revealId: entry.id });
   }
 
   function toggleField(field: SortField) {
@@ -480,23 +749,49 @@ function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect,
     return <span aria-hidden="true"> {sort.direction === "asc" ? "↑" : "↓"}</span>;
   }
 
+  function handleKeys(event: KeyboardEvent<HTMLElement>) {
+    const target = event.target;
+    if (!page?.items.length || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+      !(target instanceof HTMLElement) || !target.closest(".entry, #folder")) return;
+    const focusedId = target.closest<HTMLElement>("[data-entry-id]")?.dataset.entryId;
+    const index = page.items.findIndex((entry) => entry.id === (focusedId === undefined ? selected.id : Number(focusedId)));
+    if (event.key === "Enter" && page.items[index]?.kind === "directory") {
+      event.preventDefault();
+      onKeyboardNavigate([...trail, page.items[index]]);
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next = event.key === "ArrowDown" ? Math.min(index + 1, page.items.length - 1)
+        : index < 0 ? page.items.length - 1 : Math.max(0, index - 1);
+      const entry = page.items[next];
+      onSelect(entry);
+      event.currentTarget.querySelector<HTMLButtonElement>(`[data-entry-id="${entry.id}"]`)?.focus();
+    }
+  }
+
   return (
-    <section className="contents" aria-labelledby="folder">
+    <section className="contents folder-contents" aria-labelledby="folder" onKeyDown={handleKeys}>
       <div className="contents-header">
-        <h1 id="folder">{folder.name}</h1>
-        <label className="sort-toggle">
-          <input
-            type="checkbox"
-            checked={sort.directoriesFirst}
-            onChange={(event) => updateSort({ ...sort, directoriesFirst: event.target.checked })}
-          />
-          Folders first
-        </label>
+        <h1 id="folder" tabIndex={-1}>{folder.name}</h1>
+        <div className="folder-actions">
+          <label className="sort-toggle">
+            <input
+              type="checkbox"
+              checked={sort.directoriesFirst}
+              onChange={(event) => updateSort({ ...sort, directoriesFirst: event.target.checked })}
+            />
+            Folders first
+          </label>
+          <button type="button" aria-pressed={mapOpen} aria-controls={mapOpen ? "storage-map" : undefined}
+            onClick={toggleMap}>Storage map</button>
+        </div>
       </div>
       {folder.partial && <p>Partial results · totals reflect observed entries.</p>}
+      {mapOpen && <StorageMap scanId={scanId} folder={folder} selected={selected} onSelect={selectFromMap}
+        onOpen={(entry) => onKeyboardNavigate([...trail, entry])} describeError={errorText} />}
       {problem ? <p className="alert" role="alert">{problem}</p> : !page ? <p>Loading entries…</p> :
         page.items.length === 0 ? <p>{folder.partial ? "No entries were indexed here." : "No entries in this view."}</p> :
-        <div className="table-scroll"><table>
+        <div className="table-scroll" ref={tableScroll}><table>
           <thead><tr>
             <th scope="col" aria-sort={ariaSort("name")}>
               <button type="button" className="sort-header" onClick={() => toggleField("name")}>
@@ -521,13 +816,17 @@ function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect,
             <th scope="col">Open</th>
           </tr></thead>
           <tbody>{page.items.map((entry) => (
-            <tr key={entry.id} onDoubleClick={entry.kind === "directory" ? () => navigate([...trail, entry]) : undefined}>
-              <td><button className="entry" aria-pressed={selected.id === entry.id} onClick={() => onSelect(entry)}>{entry.name}</button></td>
-              <td>{entry.kind}</td>
-              <td>{entry.partial && "≥ "}{bytes(entry.descendantBytes ?? entry.logicalBytes)}</td>
+            <tr key={entry.id} data-selected={selected.id === entry.id} onClick={(event) => {
+              onSelect(entry);
+              event.currentTarget.querySelector<HTMLButtonElement>(".entry")?.focus({ preventScroll: true });
+            }}
+              onDoubleClick={entry.kind === "directory" ? () => navigate([...trail, entry]) : undefined}>
+              <td><button className="entry" data-entry-id={entry.id} aria-pressed={selected.id === entry.id}>{entry.name}</button></td>
+              <td><span className={`kind-icon kind-${entry.kind}`} aria-hidden="true" />{entry.kind}</td>
+              <SizeCell entry={entry} total={folder.descendantBytes} />
               <td className="timestamp">{timestamp(entry.modifiedSeconds)}</td>
               <td>{entry.kind === "directory" && <button aria-label={`Enter ${entry.name}`}
-                onClick={() => navigate([...trail, entry])}>Enter</button>}</td>
+                onClick={(event) => { event.stopPropagation(); navigate([...trail, entry]); }}>Enter</button>}</td>
             </tr>
           ))}</tbody>
         </table></div>}
@@ -538,6 +837,31 @@ function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect,
       </nav>}
     </section>
   );
+}
+
+function revealTableRow(scroller: HTMLDivElement | null, id: number) {
+  const row = scroller?.querySelector<HTMLButtonElement>(`[data-entry-id="${id}"]`)?.closest("tr");
+  if (!scroller || !row || scroller.scrollHeight <= scroller.clientHeight) return;
+  const bounds = row.getBoundingClientRect();
+  const viewport = scroller.getBoundingClientRect();
+  const headerHeight = scroller.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+  const top = viewport.top + headerHeight;
+  if (bounds.top < top) scroller.scrollTop += bounds.top - top;
+  else if (bounds.bottom > viewport.bottom) scroller.scrollTop += bounds.bottom - viewport.bottom;
+}
+
+function SizeCell({ entry, total }: { entry: Node; total: string | null }) {
+  const value = entry.descendantBytes ?? entry.logicalBytes;
+  if (value === null) return <td>Unavailable</td>;
+  const count = BigInt(value);
+  const parent = BigInt(total ?? "0");
+  const proportion = parent > 0n ? Number((count * 1000n + parent / 2n) / parent) / 10 : null;
+  const share = proportion === null ? null : proportion === 0 && count > 0n ? "<0.1%" : `${fractions.format(proportion)}%`;
+  const exact = `${entry.partial ? "≥ " : ""}${bytes(value)}`;
+  return <td className="size-cell" title={share ? `${exact} · ${share} of observed folder total` : exact}>
+    <span>{entry.partial && "≥ "}{compactBytes(count)}</span>
+    {proportion !== null && <progress max={100} value={proportion} aria-label={`${share} of observed folder total`} />}
+  </td>;
 }
 
 function Inspector({ entry }: { entry: Node }) {
@@ -553,7 +877,7 @@ function Inspector({ entry }: { entry: Node }) {
   }
 
   return (
-    <aside className="inspector" aria-labelledby="inspector">
+    <aside className="inspector" id="inspector-pane" aria-labelledby="inspector">
       <h2 id="inspector">Inspector</h2>
       <strong>{entry.name}</strong>
       <p className="path">{entry.path}</p>

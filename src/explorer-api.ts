@@ -41,18 +41,31 @@ export type Status = {
   elapsedMs: number;
   error: string | null;
 };
-export type Page = { items: Node[]; nextOffset: number | null };
+export type Page = { items: Node[]; offset: number; nextOffset: number | null };
+export type SearchQuery = {
+  mode: "search";
+  name: string;
+  extension: string;
+  kind: Node["kind"] | null;
+  minimumBytes: string | null;
+};
+export type IndexedQuery = SearchQuery | { mode: "diagnostics" };
+export type QueryPage = { items: Node[]; nextCursor: number | null };
 
 const native = {
   choose: () => invoke<Root | null>("choose_scan_root"),
+  prepareRescan: (scanId: string) => invoke<Root>("prepare_rescan", { scanId }),
   start: (rootToken: string, options: ScanOptions) => invoke<string>("start_scan", { rootToken, options }),
   status: (scanId: string) => invoke<Status>("get_scan_status", { scanId }),
   cancel: (scanId: string) => invoke<void>("cancel_scan", { scanId }),
-  children: (scanId: string, nodeId: number, offset: number, limit: number, sort: ChildSort = defaultSort) =>
-    invoke<Page>("get_children", { scanId, nodeId, offset, limit, sort }),
+  children: (scanId: string, nodeId: number, offset: number, limit: number, sort: ChildSort = defaultSort, revealId?: number) =>
+    invoke<Page>("get_children", { scanId, nodeId, offset, limit, sort, revealId }),
   directories: (scanId: string, nodeId: number, offset: number, limit: number, sort: ChildSort = directorySort) =>
     invoke<Page>("get_directories", { scanId, nodeId, offset, limit, sort }),
   details: (scanId: string, nodeId: number) => invoke<Node>("get_node_details", { scanId, nodeId }),
+  query: (scanId: string, query: IndexedQuery, cursor: number, limit: number) =>
+    invoke<QueryPage>("query_index", { scanId, query, cursor, limit }),
+  directoryTrail: (scanId: string, nodeId: number) => invoke<Node[]>("get_directory_trail", { scanId, nodeId }),
 };
 
 const demoPath = "/FileScape Demo";
@@ -87,6 +100,13 @@ const fixtures = [
   demoNode(5, 1, "/Projects/data.csv", "9007199254740993", "1764547200"),
   demoNode(6, 2, "/Notes/filesystem.txt", "312", "1764460800"),
   demoNode(7, 2, "/Notes/empty.txt", "0", "1764374400"),
+  { ...demoNode(8, 2, "/Notes/Archive"), partial: true, error: "permissionDenied" },
+  demoNode(9, 2, "/Notes/Reference"),
+  demoNode(10, 2, "/Notes/draft.pdf", "7340032"),
+  demoNode(11, 2, "/Notes/field-recording.wav", "4194304"),
+  demoNode(12, 2, "/Notes/reading-list.txt", "16384"),
+  demoNode(13, 9, "/Notes/Reference/atlas.pdf", "8388608"),
+  demoNode(14, 9, "/Notes/Reference/photos.zip", "4194304"),
 ];
 
 const kindRank: Record<Node["kind"], number> = {
@@ -154,16 +174,32 @@ function compareDemoNodes(a: Node, b: Node, sort: ChildSort) {
 }
 
 let demoSequence = 0;
-let demoJob: { id: string; started: number; canceledAt: number | null; nodes: Node[] } | undefined;
+type DemoJob = { id: string; started: number; canceledAt: number | null; nodes: Node[] };
+let demoJob: DemoJob | undefined;
+let publishedDemoJob: DemoJob | undefined;
+let pendingDemoToken: string | null = null;
+
+function stageDemoRoot(): Root {
+  pendingDemoToken = String(++demoSequence);
+  return { token: pendingDemoToken, path: demoPath };
+}
+
 function jobFor(id: string) {
-  if (demoJob?.id !== id) throw new Error("Unknown scan");
-  return demoJob;
+  if (demoJob?.id === id) return demoJob;
+  if (publishedDemoJob?.id === id) return publishedDemoJob;
+  throw new Error("Unknown scan");
 }
 
 const demo: typeof native = {
-  choose: async () => ({ token: "demo", path: demoPath }),
-  start: async (_token, options) => {
-    if (options.excludedNames.length > 64 || options.excludedNames.some((name) => new TextEncoder().encode(name).length > 1024 || name.includes("/") || name.includes("\\") || name.includes("\0"))) {
+  choose: async () => stageDemoRoot(),
+  prepareRescan: async (id) => {
+    if (publishedDemoJob?.id !== id) throw new Error("Unknown scan");
+    return stageDemoRoot();
+  },
+  start: async (token, options) => {
+    if (demoJob && (await demo.status(demoJob.id)).phase === "scanning") throw new Error("A scan is already running");
+    if (token !== pendingDemoToken) throw new Error("Choose the folder again before scanning");
+    if (options.excludedNames.length > 64 || options.excludedNames.some((name) => !name || new TextEncoder().encode(name).length > 1024 || name.includes("/") || name.includes("\\") || name.includes("\0"))) {
       throw new Error("Enter up to 64 plain entry names, without path separators");
     }
     const excluded = new Set<number>();
@@ -174,8 +210,9 @@ const demo: typeof native = {
       if (skip) excluded.add(node.id);
       return !skip;
     });
+    pendingDemoToken = null;
     demoJob = {
-      id: String(++demoSequence), started: performance.now(), canceledAt: null,
+      id: token, started: performance.now(), canceledAt: null,
       nodes,
     };
     return demoJob.id;
@@ -184,12 +221,17 @@ const demo: typeof native = {
     const job = jobFor(id);
     const elapsedMs = Math.min(1600, (job.canceledAt ?? performance.now()) - job.started);
     const phase = elapsedMs >= 1600 ? "completed" : job.canceledAt !== null ? "canceled" : "scanning";
+    if (job === demoJob && (phase === "completed" || (phase === "canceled" && !publishedDemoJob))) {
+      publishedDemoJob = job;
+    }
     const indexed = Math.max(1, Math.ceil(job.nodes.length * elapsedMs / 1600));
     const nodes = job.nodes.slice(0, indexed);
+    const failures = nodes.filter((entry) => entry.error !== null);
     return {
-      phase, elapsedMs, rootId: phase === "scanning" ? null : 0, error: null,
+      phase, elapsedMs, rootId: phase !== "scanning" && job === publishedDemoJob ? 0 : null, error: null,
       progress: {
-        entries: nodes.length, excluded: fixtures.length - job.nodes.length, errors: 0, lastError: null,
+        entries: nodes.length, excluded: fixtures.length - job.nodes.length,
+        errors: failures.length, lastError: failures.at(-1)?.error ?? null,
         logicalBytes: nodes.reduce((total, node) => total + BigInt(node.logicalBytes ?? 0), 0n).toString(),
       },
     };
@@ -198,24 +240,56 @@ const demo: typeof native = {
     const job = jobFor(id);
     job.canceledAt ??= performance.now();
   },
-  children: async (id, nodeId, offset, limit, sort = defaultSort) => {
+  children: async (id, nodeId, offset, limit, sort = defaultSort, revealId) => {
     const nodes = await demoIndex(id);
     const entries = nodes
       .filter((node) => node.parentId === nodeId)
       .sort((a, b) => compareDemoNodes(a, b, sort));
-    return { items: entries.slice(offset, offset + limit), nextOffset: offset + limit < entries.length ? offset + limit : null };
+    if (revealId !== undefined) {
+      const index = entries.findIndex((entry) => entry.id === revealId);
+      if (index < 0) throw new Error("This entry or page is unavailable");
+      offset = Math.floor(index / limit) * limit;
+    }
+    return { items: entries.slice(offset, offset + limit), offset, nextOffset: offset + limit < entries.length ? offset + limit : null };
   },
   directories: async (id, nodeId, offset, limit, sort = directorySort) => {
     const nodes = await demoIndex(id);
     const entries = nodes
       .filter((node) => node.parentId === nodeId && node.kind === "directory")
       .sort((a, b) => compareDemoNodes(a, b, sort));
-    return { items: entries.slice(offset, offset + limit), nextOffset: offset + limit < entries.length ? offset + limit : null };
+    return { items: entries.slice(offset, offset + limit), offset, nextOffset: offset + limit < entries.length ? offset + limit : null };
   },
   details: async (id, nodeId) => {
     const node = (await demoIndex(id)).find((item) => item.id === nodeId);
     if (!node) throw new Error("Unknown entry");
     return node;
+  },
+  query: async (id, query, cursor, limit) => {
+    const nodes = await demoIndex(id);
+    const entries = nodes.filter((entry) => {
+      if (entry.id < cursor) return false;
+      if (query.mode === "diagnostics") return entry.error !== null || (entry.kind === "directory" && entry.partial);
+      if (entry.parentId === null || (query.kind !== null && query.kind !== entry.kind)) return false;
+      if (query.minimumBytes !== null && (entry.logicalBytes === null || BigInt(entry.logicalBytes) < BigInt(query.minimumBytes))) {
+        return false;
+      }
+      const name = asciiLower(entry.name);
+      const dot = name.lastIndexOf(".");
+      return name.includes(asciiLower(query.name)) && (!query.extension || (dot > 0 && name.slice(dot + 1) === asciiLower(query.extension)));
+    });
+    return { items: entries.slice(0, limit), nextCursor: entries[limit]?.id ?? null };
+  },
+  directoryTrail: async (id, nodeId) => {
+    const nodes = await demoIndex(id);
+    let node = nodes.find((entry) => entry.id === nodeId);
+    if (node?.kind !== "directory") throw new Error("Unknown directory");
+    const trail: Node[] = [];
+    while (node) {
+      trail.push(node);
+      const parentId: number | null = node.parentId;
+      node = nodes.find((entry) => entry.id === parentId);
+    }
+    return trail.reverse();
   },
 };
 
@@ -229,7 +303,8 @@ async function demoIndex(id: string) {
       ? indexed.filter((entry) => entry.path.startsWith(node.path + "/"))
         .reduce((sum, entry) => sum + BigInt(entry.logicalBytes ?? 0), 0n).toString()
       : null,
-    partial: status.phase === "canceled" && node.kind === "directory",
+    partial: node.partial || (node.kind === "directory" && (status.phase === "canceled"
+      || indexed.some((entry) => entry.partial && entry.path.startsWith(node.path + "/")))),
   }));
 }
 

@@ -23,17 +23,17 @@ This document tracks architectural, UX, and product-direction improvements for F
 - [x] **Rust-side sorting (`filescape-core`, IPC, demo, and UI)** (`e7f220c`)
   - Added `ChildSort`, `SortField` (`size`, `name`, `kind`, `modified`, `scanOrder`), `SortDirection`, and `directories_first` with `O(N)` partial selection (`select_nth_unstable_by`) and strict total ordering across pages.
   - Added persistent sort state, clickable `aria-sort` column headers, and a `Folders first` toggle in the table UI and browser demo.
-- [ ] **Rust-side filtering & global search**
-  - Add fast in-memory search and filter queries across the indexed `Scan` (by name substring, extension, entry kind, or minimum byte size) so users can locate large or specific files anywhere under the scanned root.
-- [ ] **Human-readable sizes + inline proportion bars**
-  - Display compact units (`13.8 MB`, `1.72 GiB`) and subtle relative-size bars (% of parent folder) in the directory table while keeping exact `BigInt` byte counts in the Inspector and tooltips.
-- [ ] **Errors & Skipped diagnostic view**
-  - Add a Rust query and UI drawer listing all indexed nodes with `error.is_some()` (and partial branches) so users can jump straight to permission denials or disappeared entries instead of hunting folder by folder.
+- [x] **Rust-side filtering & global search**
+  - Search indexed descendants by name substring, extension, entry kind, and minimum logical file bytes. Name and extension match without regard to ASCII case.
+- [x] **Human-readable sizes + inline proportion bars**
+  - Display compact binary units and each row's share of observed folder bytes. The Inspector and tooltips retain exact byte counts.
+- [x] **Errors & Skipped diagnostic view**
+  - List indexed errors and partial directories, with links to open each location. The view reports the scan's exclusion count for entries skipped by scan rules, which may be absent from the index.
 - [ ] **Allocated disk totals, hard-link deduplication & Windows parity**
   - Compute directory-level `allocated_bytes` totals deduplicated by `(dev, ino)` alongside logical totals so sparse files and hard-linked backups are measured accurately.
   - Implement Windows `allocated_bytes` and `file_identity` extraction to match Unix metadata depth.
-- [ ] **2D storage visualization (treemap or sunburst/icicle)**
-  - Add an interactive 2D spatial visualization synchronized with the table, directory tree, and Inspector—realizing the "FileScape" storage exploration concept ahead of any future 3D work.
+- [x] **2D storage visualization (treemap)**
+  - Open the Storage map to see the largest entries by logical bytes. Selecting a tile reveals its table row and updates the Inspector. Open a folder tile to drill down with the directory tree and breadcrumbs. Smaller and zero-byte entries remain available in the table.
 
 ---
 
@@ -42,15 +42,14 @@ This document tracks architectural, UX, and product-direction improvements for F
 - [x] **Decouple sidebar directory tree from table pagination** (`76a7efa`)
   - Added `Scan::directories`, `get_directories` IPC, and a zero-overhead `has_subdirectories` bitflag on `NodeRecord` / `Node`.
   - Extracted a persistent, expandable `DirectoryTree` component in `Browser` backed by `explorer.directories` with alphabetical ordering, branch caching, per-branch `Load more folders` pagination, auto-expanded active trail, and one-click sibling folder navigation.
-- [ ] **Locked-viewport (`100vh`) desktop shell & visual polish**
-  - Lock desktop viewports to `100vh` with independent scroll containers for the sidebar, table (with sticky column headers), and Inspector, plus resizable pane splitters, subtle kind icons (folder/file/symlink/special), and system/light theme support.
+- [x] **Locked-viewport desktop shell & visual polish**
+  - Desktop panes scroll independently and the table headers stay visible. Splitters support pointer and keyboard resizing. The table has kind icons, and the theme selector supports system, light, and dark.
 - [ ] **Preserve per-folder view state on Back/Forward**
   - Store pagination offset, scroll position, and selected entry per history entry so navigating Back/Forward restores where the user left off.
-- [ ] **Re-scan current root & non-destructive scan options**
-  - Retain the active scan's root `PathBuf` in Rust to allow one-click re-scanning with updated options without re-opening the OS folder picker.
-  - Add a Dismiss/Cancel button to the scan options panel, quick exclusion presets (`.git`, `node_modules`, `target`), and keep the existing workspace visible until a replacement scan succeeds.
-- [ ] **Keyboard-first navigation & row ergonomics**
-  - Support full-row click selection, double-click to enter directories, keyboard navigation (`↑`/`↓` selection, `Enter` to open, `Backspace`/`Alt+Left` for up/back, `/` to filter), cleaner breadcrumb separators, and an "Up one level" control.
+- [x] **Re-scan current root & non-destructive scan options**
+  - Re-scan the current root with updated options from Rust's retained native path. Dismiss changes before starting, toggle common exclusions, or cancel a replacement scan while keeping the current workspace.
+- [x] **Keyboard-first navigation & row ergonomics**
+  - Select anywhere on a row and double-click directories to enter them. Use `↑`/`↓` to select, `Enter` to open a folder, `Backspace` to go up, `Alt+←`/`Alt+→` for history, or `/` to search the scan. Breadcrumb separators and Up one level expose the folder hierarchy.
 - [ ] **Live scan progress detail**
   - Surface the current directory path being traversed and scan throughput (entries/sec) during long scans.
 
@@ -58,14 +57,14 @@ This document tracks architectural, UX, and product-direction improvements for F
 
 ## Suggested Next-Session Sequence
 
-1. **Search, filtering & Errors view** in `filescape-core` + IPC + UI (finishes the core query surface).
-2. **Desktop shell upgrade:** locked `100vh` independent-scroll panes, human-readable sizes + inline percentage bars, kind icons, keyboard navigation, and non-destructive re-scan.
-3. **2D storage visualization:** interactive treemap or sunburst pane synced with the table and Inspector.
+1. **Search, filtering & Errors view** in `filescape-core` + IPC + UI. Completed.
+2. **Desktop shell upgrade** with independent-scroll panes, compact sizes, keyboard navigation, and non-destructive re-scan. Completed.
+3. **2D storage visualization** with an interactive treemap synced with folder navigation, the table, and Inspector. Completed.
 4. **Storage accuracy & scale:** deduplicated allocated totals, Windows metadata parity, and bounded parallel traversal.
 
 ---
 
 ## Verification Notes
 
-- Verified on Linux (without Tauri GTK/WebKit system libraries): `cargo fmt --all -- --check`, `cargo clippy --locked -p filescape-core --all-targets -- -D warnings`, `cargo test --locked -p filescape-core` (12/12 passing), `pnpm build`, and `pnpm test` Playwright browser suite (5/5 passing).
+- Verified on Linux with `cargo fmt --all -- --check`, `cargo clippy --locked -p filescape-core --all-targets -- -D warnings`, `cargo test --locked -p filescape-core` (13/13 passing), `pnpm build`, and `pnpm test` (11/11 Chromium browser tests passing).
 - Native desktop verification (`cargo check --locked -p filescape` and runtime smoke tests on Ubuntu and Windows) still needs to be run via CI or on a host with Tauri prerequisites after commits `e7f220c` and `76a7efa`.
