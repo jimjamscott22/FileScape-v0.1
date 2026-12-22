@@ -20,6 +20,10 @@ test("browses a completed scan and inspects an exact 64-bit file size", async ({
   const inspector = page.getByRole("complementary", { name: "Inspector" });
   await expect(inspector.getByText("/FileScape Demo/Projects/data.csv")).toBeVisible();
   await expect(inspector.getByText("9,007,199,254,740,993 B")).toBeVisible();
+  await expect(inspector.getByText("134,217,728 B", { exact: true })).toBeVisible();
+  await page.getByRole("complementary", { name: "Directory tree" }).getByRole("button", { name: "Projects", exact: true }).click();
+  await expect(inspector.getByText("Descendant allocated bytes")).toBeVisible();
+  await expect(inspector.getByText("134,221,824 B", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Back", exact: true }).click();
   await expect(page.getByRole("heading", { name: "FileScape Demo" })).toBeVisible();
   await page.getByRole("button", { name: "Forward", exact: true }).click();

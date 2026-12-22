@@ -29,9 +29,9 @@ This document tracks architectural, UX, and product-direction improvements for F
   - Display compact binary units and each row's share of observed folder bytes. The Inspector and tooltips retain exact byte counts.
 - [x] **Errors & Skipped diagnostic view**
   - List indexed errors and partial directories, with links to open each location. The view reports the scan's exclusion count for entries skipped by scan rules, which may be absent from the index.
-- [ ] **Allocated disk totals, hard-link deduplication & Windows parity**
-  - Compute directory-level `allocated_bytes` totals deduplicated by `(dev, ino)` alongside logical totals so sparse files and hard-linked backups are measured accurately.
-  - Implement Windows `allocated_bytes` and `file_identity` extraction to match Unix metadata depth.
+- [x] **Allocated disk totals, hard-link deduplication & Windows parity**
+  - The Inspector reports allocated bytes alongside logical bytes. Directory totals deduplicate hard links within each subtree and show a lower bound when allocation is incomplete.
+  - Unix uses block counts and device/inode identities. Windows reads allocation and 128-bit file IDs through metadata handles, with separate handling for sparse and compressed files.
 - [x] **2D storage visualization (treemap)**
   - Open the Storage map to see the largest entries by logical bytes. Selecting a tile reveals its table row and updates the Inspector. Open a folder tile to drill down with the directory tree and breadcrumbs. Smaller and zero-byte entries remain available in the table.
 
@@ -60,11 +60,11 @@ This document tracks architectural, UX, and product-direction improvements for F
 1. **Search, filtering & Errors view** in `filescape-core` + IPC + UI. Completed.
 2. **Desktop shell upgrade** with independent-scroll panes, compact sizes, keyboard navigation, and non-destructive re-scan. Completed.
 3. **2D storage visualization** with an interactive treemap synced with folder navigation, the table, and Inspector. Completed.
-4. **Storage accuracy & scale:** deduplicated allocated totals, Windows metadata parity, and bounded parallel traversal.
+4. **Storage accuracy & scale.** Allocated totals and Windows metadata are implemented. Bounded parallel traversal is pending.
 
 ---
 
 ## Verification Notes
 
-- Verified on Linux with `cargo fmt --all -- --check`, `cargo clippy --locked -p filescape-core --all-targets -- -D warnings`, `cargo test --locked -p filescape-core` (13/13 passing), `pnpm build`, and `pnpm test` (11/11 Chromium browser tests passing).
+- Verified on Linux with `cargo fmt --all -- --check`, `cargo clippy --locked -p filescape-core --all-targets -- -D warnings`, `cargo test --locked -p filescape-core` (14/14 passing), `pnpm build`, and `pnpm test` (11/11 Chromium browser tests passing). The core and its test code also passed Clippy for `x86_64-pc-windows-gnu`.
 - Native desktop verification (`cargo check --locked -p filescape` and runtime smoke tests on Ubuntu and Windows) still needs to be run via CI or on a host with Tauri prerequisites after commits `e7f220c` and `76a7efa`.

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::{
     borrow::Cow,
     cmp::Ordering as CmpOrdering,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{self, Metadata},
     io,
@@ -10,13 +11,19 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const FLAG_PARTIAL: u8 = 1 << 0;
-const FLAG_HAS_ALLOCATED: u8 = 1 << 1;
-const FLAG_HAS_MODIFIED: u8 = 1 << 2;
-const FLAG_HAS_CREATED: u8 = 1 << 3;
-const FLAG_HAS_ACCESSED: u8 = 1 << 4;
-const FLAG_HAS_IDENTITY: u8 = 1 << 5;
-const FLAG_HAS_SUBDIRS: u8 = 1 << 6;
+use crate::storage::{self, StorageMetadata};
+
+const FLAG_PARTIAL: u16 = 1 << 0;
+const FLAG_HAS_ALLOCATED: u16 = 1 << 1;
+const FLAG_HAS_MODIFIED: u16 = 1 << 2;
+const FLAG_HAS_CREATED: u16 = 1 << 3;
+const FLAG_HAS_ACCESSED: u16 = 1 << 4;
+const FLAG_HAS_IDENTITY: u16 = 1 << 5;
+const FLAG_HAS_SUBDIRS: u16 = 1 << 6;
+const FLAG_MAY_SHARE_ALLOCATION: u16 = 1 << 7;
+const FLAG_ALLOCATED_PARTIAL: u16 = 1 << 8;
+
+type FileKey = (u16, u128);
 
 fn decimal<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(value)
@@ -144,6 +151,7 @@ pub struct Node {
     pub logical_bytes: Option<u64>,
     #[serde(serialize_with = "optional_decimal")]
     pub allocated_bytes: Option<u64>,
+    pub allocated_partial: bool,
     #[serde(serialize_with = "optional_decimal")]
     pub descendant_bytes: Option<u64>,
     pub modified_seconds: Option<String>,
@@ -167,6 +175,8 @@ struct NodeRecord {
     created_seconds: i64,
     accessed_seconds: i64,
     inode: u64,
+    #[cfg(windows)]
+    inode_high: u64,
     name_start: usize,
     parent_id: u32,
     first_child: u32,
@@ -176,7 +186,7 @@ struct NodeRecord {
     device_index: u16,
     kind: Kind,
     error: Option<ScanError>,
-    flags: u8,
+    flags: u16,
 }
 
 impl NodeRecord {
@@ -208,6 +218,21 @@ impl NodeRecord {
         (self.flags & FLAG_HAS_ALLOCATED != 0).then_some(self.allocated_bytes)
     }
 
+    fn allocated_partial(&self) -> bool {
+        self.flags & FLAG_ALLOCATED_PARTIAL != 0
+    }
+
+    fn inode_id(&self) -> u128 {
+        let inode = u128::from(self.inode);
+        #[cfg(windows)]
+        let inode = inode | (u128::from(self.inode_high) << 64);
+        inode
+    }
+
+    fn allocation_key(&self) -> Option<FileKey> {
+        (self.flags & FLAG_HAS_IDENTITY != 0).then(|| (self.device_index, self.inode_id()))
+    }
+
     fn descendant_bytes(&self) -> Option<u64> {
         (self.kind == Kind::Directory).then_some(self.primary_bytes)
     }
@@ -233,7 +258,7 @@ impl NodeRecord {
             return None;
         }
         let dev = devices.get(self.device_index as usize)?;
-        Some(format!("{dev}:{}", self.inode))
+        Some(format!("{dev}:{}", self.inode_id()))
     }
 
     fn format_permissions(&self) -> String {
@@ -412,6 +437,7 @@ impl Scan {
             kind: record.kind,
             logical_bytes: record.logical_bytes(),
             allocated_bytes: record.allocated_bytes(),
+            allocated_partial: record.allocated_partial(),
             descendant_bytes: record.descendant_bytes(),
             modified_seconds: record.modified_seconds().map(|seconds| seconds.to_string()),
             created_seconds: record.created_seconds().map(|seconds| seconds.to_string()),
@@ -741,19 +767,6 @@ fn permissions(metadata: &Metadata) -> u16 {
     }
 }
 
-fn allocated(metadata: &Metadata) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        metadata.blocks().checked_mul(512)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
-}
-
 fn record_error(
     progress: &mut Progress,
     nodes: &mut [NodeRecord],
@@ -811,19 +824,6 @@ fn crosses_filesystem(root: &Metadata, entry: &Metadata) -> bool {
     }
 }
 
-fn file_identity(metadata: &Metadata) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((metadata.dev(), metadata.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        None
-    }
-}
-
 fn intern_device(devices: &mut Vec<u64>, device: u64) -> Option<u16> {
     if let Some(index) = devices.iter().position(|&existing| existing == device) {
         return u16::try_from(index).ok();
@@ -837,6 +837,7 @@ fn make_record(
     parent_id: Option<u32>,
     name_span: (usize, u32),
     metadata: &Metadata,
+    storage: StorageMetadata,
     devices: &mut Vec<u64>,
 ) -> NodeRecord {
     let kind = kind(metadata);
@@ -845,18 +846,13 @@ fn make_record(
     } else {
         0
     };
-    let mut flags = 0u8;
-    let allocated_bytes = if kind == Kind::File {
-        match allocated(metadata) {
-            Some(bytes) => {
-                flags |= FLAG_HAS_ALLOCATED;
-                bytes
-            }
-            None => 0,
-        }
-    } else {
-        0
-    };
+    let mut flags = 0;
+    if storage.allocated.is_some() || (kind == Kind::Directory && cfg!(any(unix, windows))) {
+        flags |= FLAG_HAS_ALLOCATED;
+    }
+    if storage.may_share_allocation {
+        flags |= FLAG_MAY_SHARE_ALLOCATION;
+    }
     let modified_seconds = match timestamp(metadata.modified()) {
         Some(seconds) => {
             flags |= FLAG_HAS_MODIFIED;
@@ -878,7 +874,8 @@ fn make_record(
         }
         None => 0,
     };
-    let (device_index, inode) = match file_identity(metadata)
+    let (device_index, inode) = match storage
+        .identity
         .and_then(|(dev, ino)| intern_device(devices, dev).map(|index| (index, ino)))
     {
         Some((index, ino)) => {
@@ -889,11 +886,13 @@ fn make_record(
     };
     NodeRecord {
         primary_bytes,
-        allocated_bytes,
+        allocated_bytes: storage.allocated.unwrap_or(0),
         modified_seconds,
         created_seconds,
         accessed_seconds,
-        inode,
+        inode: inode as u64,
+        #[cfg(windows)]
+        inode_high: (inode >> 64) as u64,
         name_start: name_span.0,
         parent_id: parent_id.unwrap_or(u32::MAX),
         first_child: 0,
@@ -904,6 +903,92 @@ fn make_record(
         kind,
         error: None,
         flags,
+    }
+}
+
+#[derive(Default)]
+struct SharedAllocations {
+    sizes: HashMap<FileKey, u64>,
+    total: u128,
+}
+
+impl SharedAllocations {
+    fn add(&mut self, key: FileKey, bytes: u64) {
+        let previous = self.sizes.entry(key).or_default();
+        if bytes > *previous {
+            self.total += u128::from(bytes - *previous);
+            *previous = bytes;
+        }
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        // Merge the smaller map into the larger one to limit work on wide trees.
+        if self.sizes.len() < other.sizes.len() {
+            std::mem::swap(self, &mut other);
+        }
+        for (key, bytes) in other.sizes {
+            self.add(key, bytes);
+        }
+    }
+}
+
+fn aggregate_allocated(nodes: &mut [NodeRecord]) {
+    // Include every observation of a file if any observation reports multiple links.
+    let shared_keys: HashSet<_> = nodes
+        .iter()
+        .filter(|node| node.flags & FLAG_MAY_SHARE_ALLOCATION != 0)
+        .filter_map(NodeRecord::allocation_key)
+        .collect();
+    let mut pending = HashMap::<usize, SharedAllocations>::new();
+
+    // Parents precede their descendants in the index. Each directory gets its own union of
+    // file IDs before passing the union up. The same file may be present in both siblings.
+    for id in (0..nodes.len()).rev() {
+        let node = &mut nodes[id];
+        let parent_id = node.parent_id as usize;
+        let (bytes, partial) = match node.kind {
+            Kind::File => match node.allocated_bytes() {
+                Some(bytes) => {
+                    if let Some(key) = node
+                        .allocation_key()
+                        .filter(|key| shared_keys.contains(key))
+                    {
+                        pending.entry(parent_id).or_default().add(key, bytes);
+                        continue;
+                    }
+                    if node.flags & FLAG_MAY_SHARE_ALLOCATION != 0 {
+                        // Allocation is known, but it might already have been counted via another path.
+                        (0, true)
+                    } else {
+                        (bytes, false)
+                    }
+                }
+                None => (0, true),
+            },
+            Kind::Directory => {
+                let regular_bytes = node.allocated_bytes;
+                let mut partial = node.is_partial() || node.allocated_partial();
+                if let Some(shared) = pending.remove(&id) {
+                    let total = u128::from(regular_bytes) + shared.total;
+                    partial |= total > u128::from(u64::MAX);
+                    node.allocated_bytes = u64::try_from(total).unwrap_or(u64::MAX);
+                    if id != 0 {
+                        pending.entry(parent_id).or_default().merge(shared);
+                    }
+                }
+                if partial {
+                    node.flags |= FLAG_ALLOCATED_PARTIAL;
+                }
+                (regular_bytes, partial)
+            }
+            _ => continue,
+        };
+        if id != 0 {
+            let parent = &mut nodes[parent_id];
+            if !add_bytes(&mut parent.allocated_bytes, bytes) || partial {
+                parent.flags |= FLAG_ALLOCATED_PARTIAL;
+            }
+        }
     }
 }
 
@@ -931,7 +1016,14 @@ pub fn scan(
         entries: 1,
         ..Progress::default()
     };
-    let mut nodes = vec![make_record(None, root_span, &root_metadata, &mut devices)];
+    let root_storage = storage::read(root, None, &root_metadata, Kind::Directory);
+    let mut nodes = vec![make_record(
+        None,
+        root_span,
+        &root_metadata,
+        root_storage,
+        &mut devices,
+    )];
     let mut cursor = 0;
     report(progress);
 
@@ -1023,7 +1115,9 @@ pub fn scan(
                 }
             };
 
-            let mut child = make_record(Some(parent_id), name_span, &metadata, &mut devices);
+            let storage = storage::read(&path, Some(&file_name), &metadata, kind(&metadata));
+            let mut child =
+                make_record(Some(parent_id), name_span, &metadata, storage, &mut devices);
             if let Some(bytes) = child.logical_bytes() {
                 if !add_bytes(&mut progress.logical_bytes, bytes) {
                     child.set_partial();
@@ -1068,6 +1162,7 @@ pub fn scan(
             );
         }
     }
+    aggregate_allocated(&mut nodes);
     Ok(Scan {
         root_path,
         nodes,
@@ -1335,6 +1430,9 @@ mod tests {
         assert_eq!(completed.progress.entries, 1);
         assert_eq!(completed.progress.excluded, 1);
         assert!(!completed.node(0).unwrap().partial);
+        if cfg!(any(unix, windows)) {
+            assert_eq!(completed.node(0).unwrap().allocated_bytes, Some(0));
+        }
 
         let partial = scan(root, OPTIONS, &cancel, |progress| {
             if progress.entries == 2 {
@@ -1344,6 +1442,7 @@ mod tests {
         .unwrap();
         assert!(partial.canceled);
         assert!(partial.node(0).unwrap().partial);
+        assert!(partial.node(0).unwrap().allocated_partial);
         assert_eq!(partial.progress.logical_bytes, 0);
     }
 
@@ -1468,22 +1567,60 @@ mod tests {
         assert!(scan.node(0).unwrap().partial);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn counts_hard_links_per_path_and_reports_file_identity() {
+    fn counts_hard_links_once_per_directory_and_preserves_logical_sizes() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let file = root.join("file");
+        fs::create_dir_all(root.join("left/nested")).unwrap();
+        fs::create_dir(root.join("right")).unwrap();
+        let file = root.join("left/file");
         fs::write(&file, b"123").unwrap();
-        fs::hard_link(&file, root.join("link")).unwrap();
+        fs::hard_link(&file, root.join("left/nested/left-link")).unwrap();
+        fs::hard_link(&file, root.join("right/right-link")).unwrap();
+        fs::write(root.join("right/independent"), b"other").unwrap();
 
         let scan = scan(root, OPTIONS, &AtomicBool::new(false), |_| {}).unwrap();
-        assert_eq!(scan.progress.logical_bytes, 6);
-        let original = scan.node(1).unwrap();
-        let link = scan.node(2).unwrap();
+        let node = |name| {
+            (1..scan.len())
+                .filter_map(|id| scan.node(id))
+                .find(|node| node.name == name)
+                .unwrap()
+        };
+        assert_eq!(scan.progress.logical_bytes, 14);
+        assert_eq!(scan.node(0).unwrap().descendant_bytes, Some(14));
+        let original = node("file");
         assert!(original.file_identity.is_some());
-        assert_eq!(original.file_identity, link.file_identity);
-        assert_eq!(original.allocated_bytes, link.allocated_bytes);
+        for link in [node("left-link"), node("right-link")] {
+            assert_eq!(original.file_identity, link.file_identity);
+            assert_eq!(original.allocated_bytes, link.allocated_bytes);
+        }
+        let unique = original.allocated_bytes.unwrap();
+        let independent = node("independent").allocated_bytes.unwrap();
+        assert_eq!(node("nested").allocated_bytes, Some(unique));
+        assert_eq!(node("left").allocated_bytes, Some(unique));
+        assert_eq!(node("right").allocated_bytes, Some(unique + independent));
+        let root = scan.node(0).unwrap();
+        assert_eq!(root.allocated_bytes, Some(unique + independent));
+        assert!(!root.allocated_partial);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_file_allocation_uses_reported_blocks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sparse");
+        let logical = 16 * 1024 * 1024;
+        fs::File::create(&path).unwrap().set_len(logical).unwrap();
+        let allocated = fs::metadata(path).unwrap().blocks() * 512;
+        let scan = scan(temp.path(), OPTIONS, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(scan.node(1).unwrap().allocated_bytes, Some(allocated));
+        let root = scan.node(0).unwrap();
+        assert_eq!(root.descendant_bytes, Some(logical));
+        assert_eq!(root.allocated_bytes, Some(allocated));
+        assert!(!root.allocated_partial);
     }
 
     #[test]
