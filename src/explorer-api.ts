@@ -16,6 +16,7 @@ export type Node = {
   kind: "directory" | "file" | "symlink" | "special";
   logicalBytes: string | null;
   allocatedBytes: string | null;
+  allocatedPartial: boolean;
   descendantBytes: string | null;
   modifiedSeconds: string | null;
   createdSeconds: string | null;
@@ -81,7 +82,8 @@ function demoNode(
     id, parentId, path, name: path.split("/").at(-1) ?? path,
     kind: bytes === undefined ? "directory" : "file",
     logicalBytes: bytes ?? null,
-    allocatedBytes: null,
+    allocatedBytes: bytes === undefined ? null : ((BigInt(bytes) + 4095n) / 4096n * 4096n).toString(),
+    allocatedPartial: false,
     descendantBytes: null,
     modifiedSeconds,
     createdSeconds: null,
@@ -97,12 +99,12 @@ const fixtures = [
   demoNode(2, 0, "/Notes", undefined, "1764460800"),
   demoNode(3, 0, "/.preferences", "128", "1764374400"),
   demoNode(4, 1, "/Projects/README.md", "1459", "1764460800"),
-  demoNode(5, 1, "/Projects/data.csv", "9007199254740993", "1764547200"),
+  { ...demoNode(5, 1, "/Projects/data.csv", "9007199254740993", "1764547200"), allocatedBytes: "134217728" },
   demoNode(6, 2, "/Notes/filesystem.txt", "312", "1764460800"),
   demoNode(7, 2, "/Notes/empty.txt", "0", "1764374400"),
   { ...demoNode(8, 2, "/Notes/Archive"), partial: true, error: "permissionDenied" },
   demoNode(9, 2, "/Notes/Reference"),
-  demoNode(10, 2, "/Notes/draft.pdf", "7340032"),
+  { ...demoNode(10, 2, "/Notes/draft.pdf", "7340032"), allocatedBytes: "6291456" },
   demoNode(11, 2, "/Notes/field-recording.wav", "4194304"),
   demoNode(12, 2, "/Notes/reading-list.txt", "16384"),
   demoNode(13, 9, "/Notes/Reference/atlas.pdf", "8388608"),
@@ -295,17 +297,35 @@ const demo: typeof native = {
 
 async function demoIndex(id: string) {
   const status = await demo.status(id);
-  return jobFor(id).nodes.slice(0, status.progress.entries).map((node, _, indexed) => ({
-    ...node,
-    childCount: indexed.filter((entry) => entry.parentId === node.id).length,
-    hasSubdirectories: indexed.some((entry) => entry.parentId === node.id && entry.kind === "directory"),
-    descendantBytes: node.kind === "directory"
-      ? indexed.filter((entry) => entry.path.startsWith(node.path + "/"))
-        .reduce((sum, entry) => sum + BigInt(entry.logicalBytes ?? 0), 0n).toString()
-      : null,
-    partial: node.partial || (node.kind === "directory" && (status.phase === "canceled"
-      || indexed.some((entry) => entry.partial && entry.path.startsWith(node.path + "/")))),
-  }));
+  return jobFor(id).nodes.slice(0, status.progress.entries).map((node, _, indexed) => {
+    if (node.kind !== "directory") return node;
+    const children = indexed.filter((entry) => entry.parentId === node.id);
+    const descendants = indexed.filter((entry) => entry.path.startsWith(node.path + "/"));
+    let logical = 0n;
+    const allocations = new Map<number | string, bigint>();
+    let allocatedPartial = false;
+    for (const entry of descendants) {
+      if (entry.kind !== "file") continue;
+      logical += BigInt(entry.logicalBytes ?? 0);
+      if (entry.allocatedBytes === null) {
+        allocatedPartial = true;
+        continue;
+      }
+      const key = entry.fileIdentity ?? entry.id;
+      const count = BigInt(entry.allocatedBytes);
+      if (count > (allocations.get(key) ?? 0n)) allocations.set(key, count);
+    }
+    const partial = node.partial || status.phase === "canceled" || descendants.some((entry) => entry.partial);
+    return {
+      ...node,
+      childCount: children.length,
+      hasSubdirectories: children.some((entry) => entry.kind === "directory"),
+      descendantBytes: logical.toString(),
+      allocatedBytes: [...allocations.values()].reduce((total, value) => total + value, 0n).toString(),
+      allocatedPartial: allocatedPartial || partial,
+      partial,
+    };
+  });
 }
 
 export const demoMode = !isTauri();

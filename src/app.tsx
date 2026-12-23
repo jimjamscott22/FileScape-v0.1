@@ -891,6 +891,9 @@ function Inspector({ entry }: { entry: Node }) {
         {entry.kind === "directory" ? <>
           <dt>Indexed children</dt><dd>{number.format(entry.childCount)}</dd>
           <dt>Descendant logical bytes</dt><dd>{entry.partial && "≥ "}{bytes(entry.descendantBytes)}</dd>
+          <dt>Descendant allocated bytes</dt><dd title="Counts each hard-linked file once within this folder">
+            {entry.allocatedPartial && entry.allocatedBytes !== null && "≥ "}{bytes(entry.allocatedBytes)}
+          </dd>
         </> : <>
           <dt>Logical bytes</dt><dd>{bytes(entry.logicalBytes)}</dd>
           <dt>Allocated bytes</dt><dd>{bytes(entry.allocatedBytes)}</dd>
@@ -899,7 +902,7 @@ function Inspector({ entry }: { entry: Node }) {
         <dt>Created</dt><dd>{timestamp(entry.createdSeconds)}</dd>
         <dt>Accessed</dt><dd>{timestamp(entry.accessedSeconds)}</dd>
         <dt>Permissions / attributes</dt><dd>{entry.permissions}</dd>
-        {entry.fileIdentity && <><dt>File identity (device:inode)</dt><dd>{entry.fileIdentity}</dd></>}
+        {entry.fileIdentity && <><dt>File identity</dt><dd>{entry.fileIdentity}</dd></>}
         <dt>Scan completeness</dt><dd>{entry.partial ? "Partial" : "Complete within scan options"}</dd>
         {entry.error && <><dt>Scan error</dt><dd>{errorText(entry.error)}</dd></>}
       </dl>
