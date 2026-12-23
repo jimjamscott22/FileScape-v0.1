@@ -688,7 +688,10 @@ function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect,
   mapOpen: boolean;
   toggleMap: () => void;
 }) {
-  const [request, setRequest] = useState<{ offset: number; revealId?: number }>({ offset: 0 });
+  const [request, setRequest] = useState<{ offset: number; revealId?: number }>(() => ({
+    offset: 0,
+    revealId: selected.parentId === folder.id ? selected.id : undefined,
+  }));
   const [page, setPage] = useState<Page | null>(null);
   const [problem, setProblem] = useState("");
   const tableScroll = useRef<HTMLDivElement>(null);

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { Node } from "../src/explorer-api";
 
 async function chooseDemo(page: Page) {
   await page.goto("/");
@@ -125,6 +126,75 @@ test("combines scan-wide filters and opens a matching file in its folder", async
   await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible();
   await expect(page.getByRole("complementary", { name: "Inspector" })
     .getByText("9,007,199,254,740,993 B")).toBeVisible();
+});
+
+test("reveals the table page containing an opened search result", async ({ page }) => {
+  await page.addInitScript(() => {
+    const root: Node = {
+      id: 0, parentId: null, name: "Fixture", path: "/Fixture", kind: "directory",
+      logicalBytes: null, allocatedBytes: null, descendantBytes: "101",
+      modifiedSeconds: null, createdSeconds: null, accessedSeconds: null,
+      permissions: "0755", fileIdentity: null, childCount: 1, hasSubdirectories: true, partial: false, error: null,
+    };
+    const folder: Node = {
+      ...root, id: 1, parentId: 0, name: "Reports", path: "/Fixture/Reports", childCount: 101, hasSubdirectories: false,
+    };
+    const files: Node[] = Array.from({ length: 101 }, (_, index) => {
+      const name = `report-${String(index + 1).padStart(3, "0")}.txt`;
+      return {
+        ...folder, id: index + 2, parentId: folder.id, name, path: `${folder.path}/${name}`,
+        kind: "file", logicalBytes: "1", descendantBytes: null, childCount: 0,
+      };
+    });
+    Object.assign(window, {
+      isTauri: true,
+      __TAURI_INTERNALS__: {
+        async invoke(command: string, { nodeId, offset = 0, limit = 100, revealId }: {
+          nodeId?: number; offset?: number; limit?: number; revealId?: number;
+        }) {
+          switch (command) {
+            case "choose_scan_root": return { token: "fixture", path: root.path };
+            case "start_scan": return "fixture";
+            case "get_scan_status": return {
+              phase: "completed", rootId: root.id, elapsedMs: 1, error: null,
+              progress: { entries: 103, logicalBytes: "101", errors: 0, excluded: 0, lastError: null },
+            };
+            case "get_node_details": return root;
+            case "get_directories": return { items: nodeId === root.id ? [folder] : [], offset, nextOffset: null };
+            case "get_directory_trail": return [root, folder];
+            case "query_index": return { items: files.slice(-1), nextCursor: null };
+            case "get_children": {
+              const children = nodeId === root.id ? [folder] : files;
+              if (revealId !== undefined) {
+                const rank = children.findIndex(({ id }) => id === revealId);
+                if (rank < 0) throw new Error("Entry is outside this folder");
+                offset = Math.floor(rank / limit) * limit;
+              }
+              const end = offset + limit;
+              return { items: children.slice(offset, end), offset, nextOffset: end < children.length ? end : null };
+            }
+            default: throw new Error(`Unexpected command: ${command}`);
+          }
+        },
+      },
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Choose folder" }).click();
+  await page.getByRole("button", { name: "Start scan" }).click();
+  await page.getByRole("button", { name: "Search scan" }).click();
+  await page.getByRole("searchbox", { name: "Name contains" }).fill("report-101.txt");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await page.getByRole("button", { name: "Go to location of report-101.txt" }).click();
+
+  const pagination = page.getByRole("navigation", { name: "Entry pages" });
+  await expect(pagination.getByText("Page 2")).toBeVisible();
+  await expect(page.getByRole("table").getByRole("button", { name: "report-101.txt", exact: true }))
+    .toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("complementary", { name: "Inspector" }).getByText("/Fixture/Reports/report-101.txt")).toBeVisible();
+  await pagination.getByRole("button", { name: "Previous" }).click();
+  await expect(pagination.getByText("Page 1")).toBeVisible();
 });
 
 test("lists a diagnostic alongside its partial ancestors and opens the affected folder", async ({ page }) => {
