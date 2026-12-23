@@ -8,12 +8,15 @@ fn main() {
         .manage(explorer::Explorer::default())
         .invoke_handler(tauri::generate_handler![
             explorer::choose_scan_root,
+            explorer::prepare_rescan,
             explorer::start_scan,
             explorer::get_scan_status,
             explorer::cancel_scan,
             explorer::get_children,
             explorer::get_directories,
             explorer::get_node_details,
+            explorer::query_index,
+            explorer::get_directory_trail,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run FileScape");

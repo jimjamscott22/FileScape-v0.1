@@ -26,7 +26,7 @@ fn optional_decimal<S: Serializer>(value: &Option<u64>, serializer: S) -> Result
     value.map(|number| number.to_string()).serialize(serializer)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     Directory,
@@ -364,6 +364,16 @@ pub struct Scan {
     pub canceled: bool,
 }
 
+#[derive(Default)]
+pub struct SearchFilter<'a> {
+    pub name: &'a str,
+    /// Filename extension without a leading dot.
+    pub extension: &'a str,
+    pub kind: Option<Kind>,
+    /// Minimum logical size in bytes. Only regular files have a logical size.
+    pub minimum_bytes: Option<u64>,
+}
+
 impl Scan {
     pub fn len(&self) -> usize {
         self.nodes.len()
@@ -415,6 +425,82 @@ impl Scan {
         })
     }
 
+    /// Return directory IDs from the scan root to the requested directory.
+    pub fn directory_trail(&self, mut id: usize) -> Option<Vec<usize>> {
+        if self.nodes.get(id)?.kind != Kind::Directory {
+            return None;
+        }
+        let mut ids = vec![id];
+        while id != 0 {
+            id = self.nodes[id].parent_id as usize;
+            ids.push(id);
+        }
+        ids.reverse();
+        Some(ids)
+    }
+
+    /// Search descendants in scan order, matching names and extensions with ASCII case folding.
+    pub fn search(
+        &self,
+        filter: SearchFilter<'_>,
+        cursor: usize,
+        limit: usize,
+    ) -> Option<(Vec<usize>, Option<usize>)> {
+        self.query_index(cursor.max(1), limit, |record| {
+            if filter.kind.is_some_and(|kind| record.kind != kind)
+                || filter.minimum_bytes.is_some_and(|minimum| {
+                    record.logical_bytes().is_none_or(|bytes| bytes < minimum)
+                })
+            {
+                return false;
+            }
+            if filter.name.is_empty() && filter.extension.is_empty() {
+                return true;
+            }
+            let name = self.names.get(record.name_span());
+            let needle = filter.name.as_bytes();
+            (needle.is_empty()
+                || name
+                    .as_encoded_bytes()
+                    .windows(needle.len())
+                    .any(|part| part.eq_ignore_ascii_case(needle)))
+                && (filter.extension.is_empty()
+                    || Path::new(&name).extension().is_some_and(|extension| {
+                        extension
+                            .as_encoded_bytes()
+                            .eq_ignore_ascii_case(filter.extension.as_bytes())
+                    }))
+        })
+    }
+
+    /// List entries with errors and partial directories, including the root if affected.
+    pub fn diagnostics(&self, cursor: usize, limit: usize) -> Option<(Vec<usize>, Option<usize>)> {
+        self.query_index(cursor, limit, |record| {
+            record.error.is_some() || (record.kind == Kind::Directory && record.is_partial())
+        })
+    }
+
+    fn query_index(
+        &self,
+        cursor: usize,
+        limit: usize,
+        matches: impl Fn(&NodeRecord) -> bool,
+    ) -> Option<(Vec<usize>, Option<usize>)> {
+        if limit == 0 || limit > 200 || cursor > self.nodes.len() {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(limit);
+        for (id, record) in self.nodes.iter().enumerate().skip(cursor) {
+            if matches(record) {
+                if ids.len() == limit {
+                    return Some((ids, Some(id)));
+                }
+                ids.push(id);
+            }
+        }
+        Some((ids, None))
+    }
+
     pub fn children(
         &self,
         id: usize,
@@ -423,6 +509,29 @@ impl Scan {
         sort: ChildSort,
     ) -> Option<(Vec<usize>, Option<usize>)> {
         self.query_children(id, offset, limit, sort, false)
+    }
+
+    /// Return the offset of the sorted page containing a direct child.
+    pub fn child_page_offset(
+        &self,
+        id: usize,
+        child_id: usize,
+        limit: usize,
+        sort: ChildSort,
+    ) -> Option<usize> {
+        let folder = self.nodes.get(id)?;
+        let start = folder.first_child as usize;
+        let children = start..start + folder.child_count as usize;
+        if folder.kind != Kind::Directory
+            || !(1..=200).contains(&limit)
+            || !children.contains(&child_id)
+        {
+            return None;
+        }
+        let rank = children
+            .filter(|&other| self.compare_nodes(other, child_id, sort).is_lt())
+            .count();
+        Some(rank / limit * limit)
     }
 
     pub fn directories(
@@ -1020,6 +1129,38 @@ mod tests {
     }
 
     #[test]
+    fn searches_the_scan_with_combined_filters_and_stable_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::create_dir(root.join("ReportFolder.csv")).unwrap();
+        fs::write(root.join("ReportA.CSV"), b"123").unwrap();
+        fs::write(root.join("nested/reportB.csv"), b"1234").unwrap();
+        fs::write(root.join("nested/report-small.csv"), b"1").unwrap();
+        fs::write(root.join("nested/report.txt"), b"1234").unwrap();
+        let scan = scan(root, OPTIONS, &AtomicBool::new(false), |_| {}).unwrap();
+        let filter = || SearchFilter {
+            name: "REPORT",
+            extension: "CSV",
+            kind: Some(Kind::File),
+            minimum_bytes: Some(3),
+        };
+
+        let (first, next) = scan.search(filter(), 0, 1).unwrap();
+        let (second, end) = scan.search(filter(), next.unwrap(), 1).unwrap();
+        assert_eq!(scan.node(first[0]).unwrap().name, "ReportA.CSV");
+        let nested = scan.node(second[0]).unwrap();
+        assert_eq!(nested.name, "reportB.csv");
+        assert_eq!(end, None);
+        assert_eq!(
+            scan.directory_trail(nested.parent_id.unwrap()),
+            Some(vec![0, nested.parent_id.unwrap()])
+        );
+        assert_eq!(scan.directory_trail(nested.id), None);
+        assert_eq!(scan.search(filter(), 0, 0), None);
+    }
+
+    #[test]
     fn sorts_children_deterministically_across_pages_and_fields() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1091,6 +1232,27 @@ mod tests {
         };
         let (by_kind, _) = scan.children(0, 0, 10, kind_sort).unwrap();
         assert_eq!(by_kind, by_dir_name);
+
+        for (sort, ids) in [
+            (ChildSort::default(), &all_by_size),
+            (dir_name_sort, &by_dir_name),
+        ] {
+            for (rank, &id) in ids.iter().enumerate() {
+                let page_offset = scan.child_page_offset(0, id, 2, sort).unwrap();
+                assert_eq!(page_offset, rank / 2 * 2);
+                assert!(scan
+                    .children(0, page_offset, 2, sort)
+                    .unwrap()
+                    .0
+                    .contains(&id));
+            }
+        }
+        let nested = scan.children(by_dir_name[0], 0, 2, kind_sort).unwrap().0[0];
+        assert_eq!(scan.child_page_offset(0, nested, 2, kind_sort), None);
+        assert_eq!(
+            scan.child_page_offset(0, by_dir_name[0], 0, kind_sort),
+            None
+        );
 
         // Size ascending
         let size_asc = ChildSort {
@@ -1204,6 +1366,14 @@ mod tests {
         assert_eq!(scan.progress.last_error, Some(ScanError::Missing));
         assert!(scan.node(0).unwrap().partial);
         assert_eq!(scan.node(0).unwrap().descendant_bytes, Some(3));
+        let (ancestors, next) = scan.diagnostics(0, 1).unwrap();
+        assert_eq!(ancestors, vec![0]);
+        assert_eq!(scan.node(0).unwrap().error, None);
+        let (errors, end) = scan.diagnostics(next.unwrap(), 1).unwrap();
+        let affected = scan.node(errors[0]).unwrap();
+        assert_eq!(affected.name, "gone");
+        assert_eq!(affected.error, Some(ScanError::Missing));
+        assert_eq!(end, None);
     }
 
     #[cfg(unix)]
