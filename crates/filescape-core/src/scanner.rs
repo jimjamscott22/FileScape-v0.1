@@ -998,7 +998,7 @@ fn aggregate_allocated(nodes: &mut [NodeRecord]) {
 }
 
 const MAX_DIRECTORY_WORKERS: usize = 4;
-const ENTRY_BATCH_SIZE: usize = 32;
+const ENTRY_BATCH_SIZE: usize = 128;
 
 enum DirectoryEvent {
     Entry(OsString, NodeRecord, Option<u64>),
@@ -1605,12 +1605,17 @@ mod tests {
             .unwrap();
         assert_eq!(branches, (1..=folders).collect::<Vec<_>>());
         for (position, id) in branches.into_iter().enumerate() {
-            let (files, next) = complete
-                .children(id, 0, files_per_folder, ChildSort::scan_order())
-                .unwrap();
+            let mut files = Vec::new();
+            let mut offset = Some(0);
+            while let Some(start) = offset {
+                let (page, next) = complete
+                    .children(id, start, 100, ChildSort::scan_order())
+                    .unwrap();
+                files.extend(page);
+                offset = next;
+            }
             let first = 1 + folders + position * files_per_folder;
             assert_eq!(files, (first..first + files_per_folder).collect::<Vec<_>>());
-            assert_eq!(next, None);
             assert_eq!(
                 complete.node(id).unwrap().descendant_bytes,
                 Some(files_per_folder as u64)
