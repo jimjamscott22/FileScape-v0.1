@@ -2,6 +2,15 @@
 
 FileScape is a cross-platform, read-only filesystem explorer. Phase 1 provides folder scanning, directory navigation, and a metadata inspector.
 
+## Install a 0.1 build
+
+Download the artifact for your platform from a successful [Phase 1 checks run](https://github.com/jimjamscott22/FileScape-v0.1/actions/workflows/phase-1.yml) and extract the ZIP.
+
+- **Windows x64** — Run the `*-setup.exe` from `filescape-windows-x64`, then launch FileScape from the Start menu. The installer is per-user. CI builds are unsigned.
+- **Ubuntu 24.04 x64** — Extract `filescape-ubuntu-24.04-x64`, then run `sudo apt install ./<installer>.deb` with the extracted filename. Launch FileScape from the application menu.
+
+To build the installer locally, install the development prerequisites below and run `pnpm tauri build --ci -- --locked`. Find the installer under `target/release/bundle/nsis/` on Windows or `target/release/bundle/deb/` on Ubuntu.
+
 ## Development
 
 Use Node.js 24, pnpm 11, and stable Rust. For the desktop app, install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for Ubuntu or Windows.
@@ -27,6 +36,8 @@ cargo test --locked -p filescape-core
 cargo check --locked -p filescape
 ```
 
-Use `FILESCAPE_CHROMIUM_PATH` to point the browser tests at a compatible local Chromium executable. The desktop Cargo check needs the native prerequisites. On each target OS, smoke-test choosing a temporary fixture folder, scanning it, canceling a longer scan, browsing its children, and confirming its byte totals in the inspector.
+Use `FILESCAPE_CHROMIUM_PATH` to point the browser tests at a compatible local Chromium executable. The desktop Cargo check needs the native prerequisites.
+
+On each target OS, install and launch the packaged app. Choose a temporary fixture with known file sizes in the native folder picker, scan it, and check its entries and logical and allocated totals in the Inspector. Restart the app, select a larger temporary fixture, and cancel after the entry count starts increasing. Verify that indexed entries can still be browsed and that unfinished folders are marked **Partial**.
 
 See [architecture and filesystem semantics](docs/architecture.md) for platform behavior and scope.
