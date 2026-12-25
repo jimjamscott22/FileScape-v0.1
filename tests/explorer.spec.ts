@@ -80,6 +80,12 @@ test("sorts entries by size by default and supports column sorting and folders-f
   await expect.poll(rowNames).toEqual(["Notes", "Projects", ".preferences"]);
   await page.getByRole("button", { name: "Enter Projects" }).click();
   await expect.poll(rowNames).toEqual(["data.csv", "README.md"]);
+  await page.getByRole("button", { name: /Name/ }).click();
+  await expect.poll(rowNames).toEqual(["README.md", "data.csv"]);
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await expect.poll(rowNames).toEqual(["Notes", "Projects", ".preferences"]);
+  await page.getByRole("button", { name: "Forward", exact: true }).click();
+  await expect.poll(rowNames).toEqual(["README.md", "data.csv"]);
 });
 
 test("keeps directory tree decoupled from table sort and supports direct sibling navigation", async ({ page }) => {
@@ -132,7 +138,7 @@ test("combines scan-wide filters and opens a matching file in its folder", async
     .getByText("9,007,199,254,740,993 B")).toBeVisible();
 });
 
-test("reveals the table page containing an opened search result", async ({ page }) => {
+async function startReportsFixture(page: Page) {
   await page.addInitScript(() => {
     const root: Node = {
       id: 0, parentId: null, name: "Fixture", path: "/Fixture", kind: "directory",
@@ -187,6 +193,45 @@ test("reveals the table page containing an opened search result", async ({ page 
   await page.goto("/");
   await page.getByRole("button", { name: "Choose folder" }).click();
   await page.getByRole("button", { name: "Start scan" }).click();
+}
+
+test("restores each visit's page, scroll and Inspector across history and query previews", async ({ page }) => {
+  await startReportsFixture(page);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("Enter Reports").click();
+  await button("Next").click();
+  await button("report-101.txt").click();
+  await button("Up one level").click();
+  await button("Back").click();
+  await expect(page.getByText("Page 2", { exact: true })).toBeVisible();
+  await expect(button("report-101.txt")).toHaveAttribute("aria-pressed", "true");
+
+  // Keep the Inspector on page two's file while browsing page one.
+  await button("Previous").click();
+  const scroller = page.locator(".table-scroll");
+  await scroller.evaluate((element) => { element.scrollTop = 420; });
+  await button("Back").click();
+  await expect(button("Enter Reports")).toBeVisible();
+  await button("Forward").click();
+  await expect(page.getByText("Page 1", { exact: true })).toBeVisible();
+  await expect(scroller).toHaveJSProperty("scrollTop", 420);
+  const inspector = page.getByRole("complementary", { name: "Inspector" });
+  await expect(inspector.getByText("/Fixture/Reports/report-101.txt")).toBeVisible();
+
+  await button("report-010.txt").click();
+  await button("Search scan").click();
+  await page.getByRole("searchbox", { name: "Name contains" }).fill("101");
+  await button("Search").click();
+  await button("report-101.txt").click();
+  await button("Back").click();
+  await button("Forward").click();
+  await expect(button("report-010.txt")).toHaveAttribute("aria-pressed", "true");
+  await button("Up one level").click();
+  await expect(button("Forward")).toBeDisabled();
+});
+
+test("reveals the table page containing an opened search result", async ({ page }) => {
+  await startReportsFixture(page);
   await page.getByRole("button", { name: "Search scan" }).click();
   await page.getByRole("searchbox", { name: "Name contains" }).fill("report-101.txt");
   await page.getByRole("button", { name: "Search", exact: true }).click();

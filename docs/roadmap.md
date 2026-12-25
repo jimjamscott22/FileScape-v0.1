@@ -44,8 +44,8 @@ This document tracks architectural, UX, and product-direction improvements for F
   - Extracted a persistent, expandable `DirectoryTree` component in `Browser` backed by `explorer.directories` with alphabetical ordering, branch caching, per-branch `Load more folders` pagination, auto-expanded active trail, and one-click sibling folder navigation.
 - [x] **Locked-viewport desktop shell & visual polish**
   - Desktop panes scroll independently and the table headers stay visible. Splitters support pointer and keyboard resizing. The table has kind icons, and the theme selector supports system, light, and dark.
-- [ ] **Preserve per-folder view state on Back/Forward**
-  - Store pagination offset, scroll position, and selected entry per history entry so navigating Back/Forward restores where the user left off.
+- [x] **Preserve per-folder view state on Back/Forward**
+  - Back and Forward restore the page, table scroll position, sort and Inspector selection for each visit. History lasts for the current scan.
 - [x] **Re-scan current root & non-destructive scan options**
   - Re-scan the current root with updated options from Rust's retained native path. Dismiss changes before starting, toggle common exclusions, or cancel a replacement scan while keeping the current workspace.
 - [x] **Keyboard-first navigation & row ergonomics**
@@ -55,7 +55,7 @@ This document tracks architectural, UX, and product-direction improvements for F
 
 ---
 
-## Suggested Next-Session Sequence
+## Phase 1 delivery
 
 1. **Search, filtering & Errors view** in `filescape-core` + IPC + UI. Completed.
 2. **Desktop shell upgrade** with independent-scroll panes, compact sizes, keyboard navigation, and non-destructive re-scan. Completed.
@@ -64,7 +64,14 @@ This document tracks architectural, UX, and product-direction improvements for F
 
 ---
 
-## Verification Notes
+## Phase 1 verification
 
-- Verified on Linux with `cargo fmt --all -- --check`, `cargo clippy --locked -p filescape-core --all-targets -- -D warnings`, `cargo test --locked -p filescape-core` (14/14 passing), `pnpm build`, and `pnpm test` (11/11 Chromium browser tests passing). The core and its test code also passed Clippy for `x86_64-pc-windows-gnu`.
-- Native desktop verification (`cargo check --locked -p filescape` and runtime smoke tests on Ubuntu and Windows) still needs to be run via CI or on a host with Tauri prerequisites after commits `e7f220c` and `76a7efa`.
+The [checks for merge `5fe3a03`](https://github.com/jimjamscott22/FileScape-v0.1/actions/runs/51752635955) passed on Ubuntu and Windows and produced both installers. The Linux baseline also passed 15 core tests and 12 Chromium tests locally. See [packaged smoke tests and the remaining Ubuntu renderer check](architecture.md#native-verification).
+
+## Proposed Phase 2 sequence
+
+1. **Folder history** (implemented here). New folders inherit the current sort. Restore each visit independently, even if the Inspector selection is on another page. Opening a new folder after Back discards forward history. Verify with a multi-page fixture and search previews.
+2. **Live scan progress**. Add an optional display path and an entries-per-second rate to the existing progress UI. For parallel scans, label the path as the most recently reported directory. Keep native paths in Rust and retain the existing update throttle. Test zero elapsed time, cancellation and replacement scans in the core and browser demo.
+3. **Generated IPC types**. Once the progress fields settle, generate TypeScript definitions from Rust and check for drift in CI. Keep generation independent of desktop libraries. Verify nullability, enum casing and exact byte strings above JavaScript's safe integer limit against both adapters.
+
+Run the repository checks for each milestone. Repeat the packaged smoke tests before release, including a standalone Ubuntu session with default graphics settings.
