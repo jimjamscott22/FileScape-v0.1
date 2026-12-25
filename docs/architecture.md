@@ -2,6 +2,12 @@
 
 The Cargo workspace contains an independently testable Rust core and the Tauri desktop host. React uses a typed adapter for both native IPC and the labeled browser demo. All assets and demo files are bundled locally. The content security policy permits the local Tauri IPC endpoint.
 
+## Shared IPC types
+
+The desktop host uses the core's Serde types for scan options, status, sorting, query filters, pages, nodes and errors. The optional `bindings` feature derives TypeScript declarations with `ts-rs`. Both adapters consume the same generated types. The Tauri command names and argument lists remain in `src/explorer-api.ts`.
+
+Custom byte serializers require explicit TypeScript string mappings. Rust tests cover their JSON representation, nullable fields, enum casing and tagged queries. CI runs `pnpm check:ipc` to compare the generated declarations with the committed file before type-checking the app and browser fixtures.
+
 ## Scan lifecycle
 
 1. The OS folder picker gives the desktop host a native path. The host keeps that path in Rust and gives the UI a one-use root token and a display string. Re-scan issues a new token using the displayed scan's native root.

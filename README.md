@@ -24,9 +24,14 @@ Choose a folder, review the scan options, and start the scan. During a scan or r
 
 Run `pnpm dev` and open http://localhost:1420 for the labeled browser demo. The demo uses built-in fixtures and requires no native prerequisites.
 
+## Shared IPC types
+
+Edit the Rust definitions in `crates/filescape-core/src/ipc.rs` or `scanner.rs`. For a new exported type, also register its declaration in `examples/generate_bindings.rs` under that crate. Run `pnpm generate:ipc` and commit `src/ipc.generated.ts` with the Rust change. The generator uses the optional `bindings` feature and needs no Tauri system libraries. Browser builds use the checked-in file.
+
 ## Checks
 
 ```sh
+pnpm check:ipc
 pnpm build
 pnpm exec playwright install chromium
 pnpm test

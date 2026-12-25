@@ -11,8 +11,8 @@ This document tracks architectural, UX, and product-direction improvements for F
   - Reconstructs lossless native `PathBuf` values on demand via `Scan::native_path`, and uses `DirEntry::metadata()` + `DirEntry::file_name()` during traversal to avoid per-file full-path allocations.
 - [x] **Typed IPC DTOs & batched progress checks** (`e7f220c`)
   - Eliminated intermediate `serde_json::Value` double-serialization in `src-tauri/src/explorer.rs` by returning typed `Node` DTOs directly, and batched `Instant::now()` checks in the scan progress callback.
-- [ ] **Generated Rust ↔ TypeScript IPC types**
-  - Introduce generated bindings (e.g., `ts-rs` or `tauri-specta`) so `src/explorer-api.ts` cannot drift from Rust DTOs.
+- [x] **Generated Rust ↔ TypeScript IPC types**
+  - Generate shared declarations with `ts-rs` and check for drift with `pnpm check:ipc` in CI.
 - [x] **Bounded parallel directory traversal**
   - Read up to four directories concurrently with bounded buffers. Assemble the index in breadth-first order to preserve contiguous child ranges and stable pagination. Canceling retains the committed entries and marks incomplete branches partial.
 
@@ -72,6 +72,6 @@ The [checks for merge `5fe3a03`](https://github.com/jimjamscott22/FileScape-v0.1
 
 1. **Folder history** (implemented here). New folders inherit the current sort. Restore each visit independently, even if the Inspector selection is on another page. Opening a new folder after Back discards forward history. Verify with a multi-page fixture and search previews.
 2. **Live scan progress** (implemented here). Publish a display path with the throttled counters. Show the average rate once elapsed time reaches 100 ms. Clear both live fields when the scan ends.
-3. **Generated IPC types**. Once the progress fields settle, generate TypeScript definitions from Rust and check for drift in CI. Keep generation independent of desktop libraries. Verify nullability, enum casing and exact byte strings above JavaScript's safe integer limit against both adapters.
+3. **Generated IPC types** (implemented here). Both adapters use the checked-in Rust-generated declarations. Generation runs independently of Tauri. Tests cover nullable fields, enum casing and exact decimal byte strings above JavaScript’s safe integer limit.
 
 Run the repository checks for each milestone. Repeat the packaged smoke tests before release, including a standalone Ubuntu session with default graphics settings.

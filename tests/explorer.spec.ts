@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { Node } from "../src/explorer-api";
+import type { Node, Status } from "../src/explorer-api";
 
 async function chooseDemo(page: Page) {
   await page.goto("/");
@@ -159,7 +159,7 @@ async function startReportsFixture(page: Page) {
   await page.addInitScript(() => {
     const root: Node = {
       id: 0, parentId: null, name: "Fixture", path: "/Fixture", kind: "directory",
-      logicalBytes: null, allocatedBytes: null, descendantBytes: "101",
+      logicalBytes: null, allocatedBytes: null, allocatedPartial: false, descendantBytes: "101",
       modifiedSeconds: null, createdSeconds: null, accessedSeconds: null,
       permissions: "0755", fileIdentity: null, childCount: 1, hasSubdirectories: true, partial: false, error: null,
     };
@@ -183,9 +183,9 @@ async function startReportsFixture(page: Page) {
             case "choose_scan_root": return { token: "fixture", path: root.path };
             case "start_scan": return "fixture";
             case "get_scan_status": return {
-              phase: "completed", rootId: root.id, elapsedMs: 1, error: null,
+              phase: "completed", lastDirectory: null, rootId: root.id, elapsedMs: 1, error: null,
               progress: { entries: 103, logicalBytes: "101", errors: 0, excluded: 0, lastError: null },
-            };
+            } satisfies Status;
             case "get_node_details": return root;
             case "get_directories": return { items: nodeId === root.id ? [folder] : [], offset, nextOffset: null };
             case "get_directory_trail": return [root, folder];

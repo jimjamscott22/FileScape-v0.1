@@ -37,6 +37,7 @@ fn optional_decimal<S: Serializer>(value: &Option<u64>, serializer: S) -> Result
     value.map(|number| number.to_string()).serialize(serializer)
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
@@ -55,6 +56,7 @@ fn kind_rank(kind: Kind) -> u8 {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SortField {
@@ -66,6 +68,7 @@ pub enum SortField {
     Modified,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SortDirection {
@@ -74,6 +77,7 @@ pub enum SortDirection {
     Desc,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChildSort {
@@ -111,6 +115,7 @@ impl ChildSort {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ScanError {
@@ -131,10 +136,12 @@ impl From<io::ErrorKind> for ScanError {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
     pub entries: usize,
+    #[cfg_attr(feature = "bindings", ts(as = "String"))]
     #[serde(serialize_with = "decimal")]
     pub logical_bytes: u64,
     pub errors: usize,
@@ -143,6 +150,7 @@ pub struct Progress {
 }
 
 /// Materialized view of an indexed filesystem entry for IPC and inspection.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
@@ -151,11 +159,14 @@ pub struct Node {
     pub path: String,
     pub name: String,
     pub kind: Kind,
+    #[cfg_attr(feature = "bindings", ts(as = "Option<String>"))]
     #[serde(serialize_with = "optional_decimal")]
     pub logical_bytes: Option<u64>,
+    #[cfg_attr(feature = "bindings", ts(as = "Option<String>"))]
     #[serde(serialize_with = "optional_decimal")]
     pub allocated_bytes: Option<u64>,
     pub allocated_partial: bool,
+    #[cfg_attr(feature = "bindings", ts(as = "Option<String>"))]
     #[serde(serialize_with = "optional_decimal")]
     pub descendant_bytes: Option<u64>,
     pub modified_seconds: Option<String>,

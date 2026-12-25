@@ -12,7 +12,9 @@ import {
   type Node,
   type Page,
   type QueryPage,
+  type RequestError,
   type Root,
+  type ScanError,
   type ScanOptions,
   type SearchQuery,
   type SortField,
@@ -42,7 +44,7 @@ const errors: Record<string, string> = {
   notReady: "The scan index is still being prepared",
   invalidNodeOrPage: "This entry or page is unavailable",
   invalidMinimumBytes: "Enter a whole number of bytes from 0 to 18,446,744,073,709,551,615",
-};
+} satisfies Record<RequestError | ScanError, string>;
 
 function errorText(error: unknown) {
   if (typeof error === "string") return errors[error] ?? error;
