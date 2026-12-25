@@ -3,11 +3,15 @@ use std::{
     borrow::Cow,
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, HashSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, Metadata},
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender},
+    },
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -204,6 +208,22 @@ impl NodeRecord {
 
     fn set_has_subdirectories(&mut self) {
         self.flags |= FLAG_HAS_SUBDIRS;
+    }
+
+    fn link_to_index(
+        &mut self,
+        parent_id: u32,
+        (name_start, name_len): (usize, u32),
+        device: Option<u64>,
+        devices: &mut Vec<u64>,
+    ) {
+        self.parent_id = parent_id;
+        self.name_start = name_start;
+        self.name_len = name_len;
+        if let Some(index) = device.and_then(|device| intern_device(devices, device)) {
+            self.device_index = index;
+            self.flags |= FLAG_HAS_IDENTITY;
+        }
     }
 
     fn name_span(&self) -> (usize, u32) {
@@ -833,13 +853,7 @@ fn intern_device(devices: &mut Vec<u64>, device: u64) -> Option<u16> {
     Some(index)
 }
 
-fn make_record(
-    parent_id: Option<u32>,
-    name_span: (usize, u32),
-    metadata: &Metadata,
-    storage: StorageMetadata,
-    devices: &mut Vec<u64>,
-) -> NodeRecord {
+fn make_record(metadata: &Metadata, storage: &StorageMetadata) -> NodeRecord {
     let kind = kind(metadata);
     let primary_bytes = if kind == Kind::File {
         metadata.len()
@@ -874,16 +888,7 @@ fn make_record(
         }
         None => 0,
     };
-    let (device_index, inode) = match storage
-        .identity
-        .and_then(|(dev, ino)| intern_device(devices, dev).map(|index| (index, ino)))
-    {
-        Some((index, ino)) => {
-            flags |= FLAG_HAS_IDENTITY;
-            (index, ino)
-        }
-        None => (0, 0),
-    };
+    let inode = storage.identity.map_or(0, |(_, inode)| inode);
     NodeRecord {
         primary_bytes,
         allocated_bytes: storage.allocated.unwrap_or(0),
@@ -893,13 +898,13 @@ fn make_record(
         inode: inode as u64,
         #[cfg(windows)]
         inode_high: (inode >> 64) as u64,
-        name_start: name_span.0,
-        parent_id: parent_id.unwrap_or(u32::MAX),
+        name_start: 0,
+        parent_id: u32::MAX,
         first_child: 0,
         child_count: 0,
-        name_len: name_span.1,
+        name_len: 0,
         permissions: permissions(metadata),
-        device_index,
+        device_index: 0,
         kind,
         error: None,
         flags,
@@ -992,8 +997,251 @@ fn aggregate_allocated(nodes: &mut [NodeRecord]) {
     }
 }
 
-/// Walk one selected directory with at most one open directory iterator.
-/// The node list doubles as the traversal queue and is published after aggregation.
+const MAX_DIRECTORY_WORKERS: usize = 4;
+const ENTRY_BATCH_SIZE: usize = 128;
+
+enum DirectoryEvent {
+    Entry(OsString, NodeRecord, Option<u64>),
+    Excluded { partial: bool },
+    Error(ScanError),
+}
+
+struct DirectoryReader<'a> {
+    root: &'a Path,
+    root_metadata: &'a Metadata,
+    options: Options<'a>,
+    cancel: &'a AtomicBool,
+}
+
+impl DirectoryReader<'_> {
+    fn entries<'a>(
+        &'a self,
+        path: &'a Path,
+        id: usize,
+    ) -> impl Iterator<Item = DirectoryEvent> + 'a {
+        let result = fs::symlink_metadata(path).and_then(|metadata| {
+            if kind(&metadata) != Kind::Directory {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            if self.options.stay_on_filesystem && crosses_filesystem(self.root_metadata, &metadata)
+            {
+                return Ok(None);
+            }
+            fs::read_dir(path).map(Some)
+        });
+        let (mut entries, initial) = match result {
+            Ok(Some(entries)) => (Some(entries), None),
+            Ok(None) => (None, Some(DirectoryEvent::Excluded { partial: true })),
+            Err(error) => (None, Some(DirectoryEvent::Error(error.kind().into()))),
+        };
+        let children = std::iter::from_fn(move || {
+            if self.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let entry = entries.as_mut()?.next()?;
+            Some(
+                match entry.and_then(|entry| Ok((entry.file_name(), entry.metadata()?))) {
+                    Ok((name, metadata)) => {
+                        let excluded_name = self
+                            .options
+                            .excluded_names
+                            .iter()
+                            .any(|excluded| name.as_os_str() == OsStr::new(excluded));
+                        let pseudo_filesystem = cfg!(target_os = "linux")
+                            && id == 0
+                            && self.root == Path::new("/")
+                            && matches!(name.to_str(), Some("proc" | "sys" | "dev"));
+                        if excluded_name
+                            || pseudo_filesystem
+                            || (!self.options.include_hidden && hidden(&name, &metadata))
+                        {
+                            DirectoryEvent::Excluded { partial: false }
+                        } else {
+                            let storage =
+                                storage::read(path, Some(&name), &metadata, kind(&metadata));
+                            DirectoryEvent::Entry(
+                                name,
+                                make_record(&metadata, &storage),
+                                storage.identity.map(|(device, _)| device),
+                            )
+                        }
+                    }
+                    Err(error) => DirectoryEvent::Error(error.kind().into()),
+                },
+            )
+        });
+        initial.into_iter().chain(children)
+    }
+}
+
+struct DirectoryJob {
+    id: usize,
+    path: PathBuf,
+    events: SyncSender<Vec<DirectoryEvent>>,
+}
+
+impl Scan {
+    fn index_directory(
+        &mut self,
+        id: usize,
+        events: impl IntoIterator<Item = DirectoryEvent>,
+        cancel: &AtomicBool,
+        report: &mut impl FnMut(Progress),
+    ) {
+        let Ok(first_child) = u32::try_from(self.nodes.len()) else {
+            record_error(
+                &mut self.progress,
+                &mut self.nodes,
+                Some(id),
+                ScanError::Overflow,
+            );
+            report(self.progress);
+            return;
+        };
+        self.nodes[id].first_child = first_child;
+
+        let mut events = events.into_iter();
+        while !cancel.load(Ordering::Relaxed) {
+            let Some(event) = events.next() else { break };
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            match event {
+                DirectoryEvent::Error(error) => {
+                    record_error(&mut self.progress, &mut self.nodes, Some(id), error);
+                }
+                DirectoryEvent::Excluded { partial } => {
+                    if partial {
+                        self.nodes[id].set_partial();
+                    }
+                    self.progress.excluded += 1;
+                }
+                DirectoryEvent::Entry(name, mut child, device) => {
+                    if self.nodes.len() >= u32::MAX as usize {
+                        record_error(
+                            &mut self.progress,
+                            &mut self.nodes,
+                            Some(id),
+                            ScanError::Overflow,
+                        );
+                        report(self.progress);
+                        break;
+                    }
+                    let name_span = match self.names.push(&name) {
+                        Ok(span) => span,
+                        Err(error) => {
+                            record_error(&mut self.progress, &mut self.nodes, Some(id), error);
+                            report(self.progress);
+                            continue;
+                        }
+                    };
+                    child.link_to_index(id as u32, name_span, device, &mut self.devices);
+                    if let Some(bytes) = child.logical_bytes() {
+                        if !add_bytes(&mut self.progress.logical_bytes, bytes) {
+                            child.set_partial();
+                            child.error = Some(ScanError::Overflow);
+                            record_error(
+                                &mut self.progress,
+                                &mut self.nodes,
+                                Some(id),
+                                ScanError::Overflow,
+                            );
+                        }
+                    }
+                    if child.kind == Kind::Directory {
+                        self.nodes[id].set_has_subdirectories();
+                    }
+                    self.nodes.push(child);
+                    self.nodes[id].child_count += 1;
+                    self.progress.entries += 1;
+                }
+            }
+            report(self.progress);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            self.nodes[id].set_partial();
+        }
+    }
+
+    fn walk(&mut self, reader: &DirectoryReader<'_>, report: &mut impl FnMut(Progress)) {
+        let cancel = reader.cancel;
+        let mut cursor = 0;
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..MAX_DIRECTORY_WORKERS)
+                .filter_map(|_| {
+                    let (jobs, queue) = mpsc::channel::<DirectoryJob>();
+                    thread::Builder::new()
+                        .name("filescape-directory".into())
+                        .spawn_scoped(scope, move || {
+                            for DirectoryJob { id, path, events } in queue {
+                                if cancel.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let mut entries = reader.entries(&path, id);
+                                loop {
+                                    let batch: Vec<_> =
+                                        entries.by_ref().take(ENTRY_BATCH_SIZE).collect();
+                                    if batch.is_empty() || events.send(batch).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        })
+                        .ok()
+                        .map(|_| jobs)
+                })
+                .collect();
+
+            let batch_limit = workers.len().max(1);
+            let mut batch = Vec::with_capacity(batch_limit);
+            while cursor < self.nodes.len() && !cancel.load(Ordering::Relaxed) {
+                // The node vector is the BFS queue. Dispatch a bounded group of directories
+                // and commit each directory in order, with all of its children contiguous.
+                while cursor < self.nodes.len()
+                    && batch.len() < batch_limit
+                    && !cancel.load(Ordering::Relaxed)
+                {
+                    let id = cursor;
+                    cursor += 1;
+                    if self.nodes[id].kind == Kind::Directory && !self.nodes[id].is_partial() {
+                        batch.push(id);
+                    }
+                }
+                if let [id] = batch.as_slice() {
+                    let path = self.native_path(*id).expect("indexed directory path");
+                    self.index_directory(*id, reader.entries(&path, *id), cancel, report);
+                } else {
+                    let results: Vec<_> = batch
+                        .iter()
+                        .zip(&workers)
+                        .map(|(&id, worker)| {
+                            let path = self.native_path(id).expect("indexed directory path");
+                            let (events, results) = mpsc::sync_channel(2);
+                            worker
+                                .send(DirectoryJob { id, path, events })
+                                .expect("directory worker");
+                            (id, results)
+                        })
+                        .collect();
+                    for (id, results) in results {
+                        self.index_directory(id, results.into_iter().flatten(), cancel, report);
+                    }
+                }
+                batch.clear();
+            }
+        });
+        self.canceled = cancel.load(Ordering::Relaxed);
+        if self.canceled {
+            for node in &mut self.nodes[cursor..] {
+                if node.kind == Kind::Directory {
+                    node.set_partial();
+                }
+            }
+        }
+    }
+}
+
+/// Walk one selected directory and publish its breadth-first index after aggregation.
 pub fn scan(
     root: &Path,
     options: Options<'_>,
@@ -1006,144 +1254,41 @@ pub fn scan(
         return Err(ScanError::InvalidRoot);
     }
 
-    let root_path = root.to_path_buf();
     let mut names = NameArena::default();
     let mut devices = Vec::new();
     let root_name = root.file_name().unwrap_or(root.as_os_str());
     let root_span = names.push(root_name)?;
-
-    let mut progress = Progress {
-        entries: 1,
-        ..Progress::default()
-    };
     let root_storage = storage::read(root, None, &root_metadata, Kind::Directory);
-    let mut nodes = vec![make_record(
-        None,
+    let mut root_record = make_record(&root_metadata, &root_storage);
+    root_record.link_to_index(
+        u32::MAX,
         root_span,
-        &root_metadata,
-        root_storage,
+        root_storage.identity.map(|(device, _)| device),
         &mut devices,
-    )];
-    let mut cursor = 0;
-    report(progress);
+    );
+    let mut index = Scan {
+        root_path: root.to_path_buf(),
+        nodes: vec![root_record],
+        names,
+        devices,
+        progress: Progress {
+            entries: 1,
+            ..Progress::default()
+        },
+        canceled: false,
+    };
+    report(index.progress);
+    index.walk(
+        &DirectoryReader {
+            root,
+            root_metadata: &root_metadata,
+            options,
+            cancel,
+        },
+        &mut report,
+    );
 
-    while cursor < nodes.len() && !cancel.load(Ordering::Relaxed) {
-        let id = cursor;
-        cursor += 1;
-        if nodes[id].kind != Kind::Directory || nodes[id].is_partial() {
-            continue;
-        }
-        let path = reconstruct_path(&root_path, &nodes, &names, id);
-        let entries = fs::symlink_metadata(&path).and_then(|metadata| {
-            if kind(&metadata) != Kind::Directory {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            if options.stay_on_filesystem && crosses_filesystem(&root_metadata, &metadata) {
-                return Ok(None);
-            }
-            fs::read_dir(&path).map(Some)
-        });
-        let mut entries = match entries {
-            Ok(Some(entries)) => entries,
-            Ok(None) => {
-                nodes[id].set_partial();
-                progress.excluded += 1;
-                report(progress);
-                continue;
-            }
-            Err(error) => {
-                record_error(&mut progress, &mut nodes, Some(id), error.kind().into());
-                report(progress);
-                continue;
-            }
-        };
-
-        let Ok(first_child) = u32::try_from(nodes.len()) else {
-            record_error(&mut progress, &mut nodes, Some(id), ScanError::Overflow);
-            report(progress);
-            continue;
-        };
-        let parent_id = id as u32;
-        nodes[id].first_child = first_child;
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                nodes[id].set_partial();
-                break;
-            }
-            let Some(entry) = entries.next() else { break };
-            let entry_data = entry.and_then(|entry| {
-                let metadata = entry.metadata()?;
-                Ok((entry.file_name(), metadata))
-            });
-            let (file_name, metadata) = match entry_data {
-                Ok(data) => data,
-                Err(error) => {
-                    record_error(&mut progress, &mut nodes, Some(id), error.kind().into());
-                    report(progress);
-                    continue;
-                }
-            };
-            let excluded_name = options
-                .excluded_names
-                .iter()
-                .any(|excluded| file_name.as_os_str() == OsStr::new(excluded));
-            let pseudo_filesystem = cfg!(target_os = "linux")
-                && id == 0
-                && root == Path::new("/")
-                && matches!(file_name.to_str(), Some("proc" | "sys" | "dev"));
-            if excluded_name
-                || pseudo_filesystem
-                || (!options.include_hidden && hidden(&file_name, &metadata))
-            {
-                progress.excluded += 1;
-                report(progress);
-                continue;
-            }
-
-            if nodes.len() >= u32::MAX as usize {
-                record_error(&mut progress, &mut nodes, Some(id), ScanError::Overflow);
-                report(progress);
-                break;
-            }
-            let name_span = match names.push(&file_name) {
-                Ok(span) => span,
-                Err(error) => {
-                    record_error(&mut progress, &mut nodes, Some(id), error);
-                    report(progress);
-                    continue;
-                }
-            };
-
-            let storage = storage::read(&path, Some(&file_name), &metadata, kind(&metadata));
-            let mut child =
-                make_record(Some(parent_id), name_span, &metadata, storage, &mut devices);
-            if let Some(bytes) = child.logical_bytes() {
-                if !add_bytes(&mut progress.logical_bytes, bytes) {
-                    child.set_partial();
-                    child.error = Some(ScanError::Overflow);
-                    record_error(&mut progress, &mut nodes, Some(id), ScanError::Overflow);
-                }
-            }
-            let is_dir = child.kind == Kind::Directory;
-            nodes.push(child);
-            nodes[id].child_count += 1;
-            if is_dir {
-                nodes[id].set_has_subdirectories();
-            }
-            progress.entries += 1;
-            report(progress);
-        }
-    }
-
-    let canceled = cancel.load(Ordering::Relaxed);
-    if canceled {
-        for node in &mut nodes[cursor..] {
-            if node.kind == Kind::Directory {
-                node.set_partial();
-            }
-        }
-    }
+    let nodes = &mut index.nodes;
     for id in (1..nodes.len()).rev() {
         let child = &nodes[id];
         let parent_id = child.parent_id as usize;
@@ -1155,22 +1300,15 @@ pub fn scan(
         }
         if !add_bytes(&mut parent.primary_bytes, bytes) {
             record_error(
-                &mut progress,
-                &mut nodes,
+                &mut index.progress,
+                nodes,
                 Some(parent_id),
                 ScanError::Overflow,
             );
         }
     }
-    aggregate_allocated(&mut nodes);
-    Ok(Scan {
-        root_path,
-        nodes,
-        names,
-        devices,
-        progress,
-        canceled,
-    })
+    aggregate_allocated(nodes);
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -1444,6 +1582,63 @@ mod tests {
         assert!(partial.node(0).unwrap().partial);
         assert!(partial.node(0).unwrap().allocated_partial);
         assert_eq!(partial.progress.logical_bytes, 0);
+    }
+
+    #[test]
+    fn directory_workers_keep_breadth_first_ranges_and_cancel_with_buffered_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let folders = MAX_DIRECTORY_WORKERS + 1;
+        let files_per_folder = ENTRY_BATCH_SIZE * 3 + 1;
+        for branch in 0..folders {
+            let directory = root.join(format!("branch-{branch}"));
+            fs::create_dir(&directory).unwrap();
+            for file in 0..files_per_folder {
+                fs::write(directory.join(format!("file-{file}")), b"x").unwrap();
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let complete = scan(root, OPTIONS, &cancel, |_| {}).unwrap();
+        let (branches, _) = complete
+            .children(0, 0, folders, ChildSort::scan_order())
+            .unwrap();
+        assert_eq!(branches, (1..=folders).collect::<Vec<_>>());
+        for (position, id) in branches.into_iter().enumerate() {
+            let mut files = Vec::new();
+            let mut offset = Some(0);
+            while let Some(start) = offset {
+                let (page, next) = complete
+                    .children(id, start, 100, ChildSort::scan_order())
+                    .unwrap();
+                files.extend(page);
+                offset = next;
+            }
+            let first = 1 + folders + position * files_per_folder;
+            assert_eq!(files, (first..first + files_per_folder).collect::<Vec<_>>());
+            assert_eq!(
+                complete.node(id).unwrap().descendant_bytes,
+                Some(files_per_folder as u64)
+            );
+        }
+        assert_eq!(
+            complete.progress.logical_bytes,
+            (folders * files_per_folder) as u64
+        );
+
+        let partial = scan(root, OPTIONS, &cancel, |progress| {
+            if progress.logical_bytes == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert!(partial.canceled);
+        assert_eq!(partial.progress.logical_bytes, 1);
+        assert_eq!(partial.progress.entries, folders + 2);
+        assert_eq!(partial.node(1).unwrap().child_count, 1);
+        for id in 0..=folders {
+            assert!(partial.node(id).unwrap().partial);
+        }
     }
 
     #[test]

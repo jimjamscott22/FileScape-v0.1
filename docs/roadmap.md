@@ -13,8 +13,8 @@ This document tracks architectural, UX, and product-direction improvements for F
   - Eliminated intermediate `serde_json::Value` double-serialization in `src-tauri/src/explorer.rs` by returning typed `Node` DTOs directly, and batched `Instant::now()` checks in the scan progress callback.
 - [ ] **Generated Rust ↔ TypeScript IPC types**
   - Introduce generated bindings (e.g., `ts-rs` or `tauri-specta`) so `src/explorer-api.ts` cannot drift from Rust DTOs.
-- [ ] **Bounded parallel directory traversal**
-  - Move from single-threaded BFS to a bounded parallel walker to improve SSD and Windows scan throughput (4–10×) while preserving deterministic query ordering and responsive cancellation.
+- [x] **Bounded parallel directory traversal**
+  - Read up to four directories concurrently with bounded buffers. Assemble the index in breadth-first order to preserve contiguous child ranges and stable pagination. Canceling retains the committed entries and marks incomplete branches partial.
 
 ---
 
@@ -60,7 +60,7 @@ This document tracks architectural, UX, and product-direction improvements for F
 1. **Search, filtering & Errors view** in `filescape-core` + IPC + UI. Completed.
 2. **Desktop shell upgrade** with independent-scroll panes, compact sizes, keyboard navigation, and non-destructive re-scan. Completed.
 3. **2D storage visualization** with an interactive treemap synced with folder navigation, the table, and Inspector. Completed.
-4. **Storage accuracy & scale.** Allocated totals and Windows metadata are implemented. Bounded parallel traversal is pending.
+4. **Storage accuracy & scale.** Allocated totals, Windows metadata, and bounded parallel traversal. Completed.
 
 ---
 
