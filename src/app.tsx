@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useRef, type Ref, useState, type KeyboardEvent } from "react";
 import { ExplorerPanes } from "./pane-splitter";
 import { bytes, compactBytes } from "./format-bytes";
 import { StorageMap } from "./storage-map";
@@ -220,20 +220,31 @@ export function App() {
         {showingPrevious && phase === "failed" && <span role="alert">{errorText(status?.error)}</span>}
         {status && <>
           <span>{number.format(status.progress.entries)} entries</span>
+          {scanning && <span title="Average since scan started">
+            {status.elapsedMs >= 100 ? number.format(Math.round(status.progress.entries * 1000 / status.elapsedMs)) : "—"} entries/s
+          </span>}
           <span>{bytes(status.progress.logicalBytes)} observed</span>
           <span>{number.format(status.progress.errors)} {status.progress.errors === 1 ? "error" : "errors"}{status.progress.lastError && ` · ${errorText(status.progress.lastError)}`}</span>
           <span>{number.format(status.progress.excluded)} excluded</span>
           <span>{(status.elapsedMs / 1000).toFixed(1)} s</span>
+          {scanning && status.lastDirectory && <div className="scan-directory">
+            Last reported folder <bdi title={status.lastDirectory}>{status.lastDirectory}</bdi>
+          </div>}
         </>}
       </footer>
     </div>
   );
 }
 
+type TablePosition = { offset: number; scrollTop: number; scrollLeft: number };
+type Visit = { trail: Node[]; selected: Node; sort: ChildSort; table?: TablePosition };
+
 function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number; excluded: number }) {
-  const [trail, setTrail] = useState<Node[]>([]);
+  const readTable = useRef<() => TablePosition | undefined>(null);
   const [position, setPosition] = useState(0);
-  const [history, setHistory] = useState<Node[][]>([]);
+  const [history, setHistory] = useState<Visit[]>([]);
+  const visit = history[position];
+  const trail = visit?.trail ?? [];
   const [sort, setSort] = useState<ChildSort>(defaultSort);
   const [selected, setSelected] = useState<Node | null>(null);
   const [view, setView] = useState<IndexedQuery["mode"] | null>(null);
@@ -246,32 +257,53 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
     let active = true;
     explorer.details(scanId, rootId).then((node) => {
       if (active) {
-        setTrail([node]);
-        setHistory([[node]]);
+        setHistory([{ trail: [node], selected: node, sort: defaultSort }]);
         setSelected(node);
       }
     }, (error) => { if (active) setProblem(errorText(error)); });
     return () => { active = false; };
   }, [scanId, rootId]);
 
+  function snapshot(): Visit {
+    // While a query is open the Inspector can show a result from another folder.
+    return view ? visit : { trail, selected: selected ?? visit.selected, sort, table: readTable.current?.() };
+  }
+
+  function saveVisit(current: Visit) {
+    const updated = history.slice();
+    updated[position] = current;
+    setHistory(updated);
+  }
+
+  function showQuery(mode: typeof view) {
+    if (!visit) return;
+    if (!view) saveVisit(snapshot());
+    if (!mode) setSelected(visit.selected);
+    setView(mode);
+  }
+
   function navigate(next: Node[], entry?: Node) {
     const target = next.at(-1);
     if (!target) return;
     setView(null);
     setSelected(entry ?? target);
-    if (target.id === trail.at(-1)?.id) return;
-    setHistory([...history.slice(0, position + 1), next]);
+    const destination = { trail: next, selected: entry ?? target, sort };
+    if (target.id === trail.at(-1)?.id) {
+      if (view) saveVisit(destination);
+      return;
+    }
+    setHistory([...history.slice(0, position), snapshot(), destination]);
     setPosition(position + 1);
-    setTrail(next);
   }
 
   function move(step: number) {
     const next = history[position + step];
     if (!next) return;
+    saveVisit(snapshot());
     setView(null);
-    setTrail(next);
     setPosition(position + step);
-    setSelected(next.at(-1) ?? null);
+    setSelected(next.selected);
+    setSort(next.sort);
   }
 
   const rootNode = trail[0];
@@ -293,7 +325,7 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
     if (event.key === "/" && !event.altKey) {
       event.preventDefault();
       if (view === "search") workspace.current?.querySelector<HTMLInputElement>('input[name="name"]')?.focus();
-      else setView("search");
+      else showQuery("search");
     } else if (event.altKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
       const step = event.key === "ArrowLeft" ? -1 : 1;
@@ -331,9 +363,9 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
         </ol>
         <div className="query-actions" role="group" aria-label="Scan queries">
           <button disabled={!folder} aria-pressed={view === "search"}
-            onClick={() => setView(view === "search" ? null : "search")}>Search scan</button>
+            onClick={() => showQuery(view === "search" ? null : "search")}>Search scan</button>
           <button disabled={!folder} aria-pressed={view === "diagnostics"}
-            onClick={() => setView(view === "diagnostics" ? null : "diagnostics")}>Errors &amp; skipped</button>
+            onClick={() => showQuery(view === "diagnostics" ? null : "diagnostics")}>Errors &amp; skipped</button>
         </div>
       </nav>
       {problem && <p className="alert" role="alert">{problem}</p>}
@@ -358,6 +390,8 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
             key={`folder-${folder.id}`}
             scanId={scanId}
             folder={folder}
+            readTable={readTable}
+            initialTable={visit.table}
             trail={trail}
             sort={sort}
             onSortChange={setSort}
@@ -675,8 +709,10 @@ function DirectoryTree({ scanId, root, trail, selected, onNavigate }: {
   );
 }
 
-function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect, navigate, onKeyboardNavigate, mapOpen, toggleMap }: {
+function Folder({ readTable, initialTable, scanId, folder, trail, sort, onSortChange, selected, onSelect, navigate, onKeyboardNavigate, mapOpen, toggleMap }: {
   scanId: string;
+  readTable: Ref<() => TablePosition | undefined>;
+  initialTable?: TablePosition;
   folder: Node;
   trail: Node[];
   sort: ChildSort;
@@ -688,9 +724,10 @@ function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect,
   mapOpen: boolean;
   toggleMap: () => void;
 }) {
-  const [request, setRequest] = useState<{ offset: number; revealId?: number }>(() => ({
-    offset: 0,
-    revealId: selected.parentId === folder.id ? selected.id : undefined,
+  const [request, setRequest] = useState<{ offset: number; revealId?: number; restore?: TablePosition }>(() => ({
+    offset: initialTable?.offset ?? 0,
+    restore: initialTable,
+    revealId: !initialTable && selected.parentId === folder.id ? selected.id : undefined,
   }));
   const [page, setPage] = useState<Page | null>(null);
   const [problem, setProblem] = useState("");
@@ -705,9 +742,20 @@ function Folder({ scanId, folder, trail, sort, onSortChange, selected, onSelect,
     return () => { active = false; };
   }, [scanId, folder.id, request, sort]);
 
-  useEffect(() => {
-    if (page && request.revealId !== undefined) revealTableRow(tableScroll.current, request.revealId);
-  }, [page, request.revealId]);
+  useImperativeHandle(readTable, () => () => {
+    if (!page) return request.restore;
+    const { scrollTop = 0, scrollLeft = 0 } = tableScroll.current ?? {};
+    return { offset: page.offset, scrollTop, scrollLeft };
+  }, [page, request]);
+
+  useLayoutEffect(() => {
+    if (!page) return;
+    if (request.restore) {
+      tableScroll.current?.scrollTo(request.restore.scrollLeft, request.restore.scrollTop);
+    } else if (request.revealId !== undefined) {
+      revealTableRow(tableScroll.current, request.revealId);
+    }
+  }, [page, request]);
 
   function changePage(next: number) {
     setPage(null);

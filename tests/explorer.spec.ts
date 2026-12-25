@@ -32,6 +32,23 @@ test("browses a completed scan and inspects an exact 64-bit file size", async ({
   expect(problems).toEqual([]);
 });
 
+test("shows the last reported folder and average scan rate only while scanning", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+  await page.clock.pauseAt(new Date("2026-01-01T00:01:00Z"));
+  await chooseDemo(page);
+  await page.getByRole("button", { name: "Start scan" }).click();
+  const footer = page.getByRole("contentinfo");
+  await expect(footer.getByText("— entries/s")).toBeVisible();
+  await expect(footer.getByTitle("/FileScape Demo", { exact: true })).toBeVisible();
+  await page.clock.fastForward(600);
+  await expect(footer.getByText("10 entries/s")).toBeVisible();
+  await expect(footer.getByTitle("/FileScape Demo/Projects", { exact: true })).toBeVisible();
+  await page.clock.fastForward(1050);
+  await expect(footer.getByRole("status")).toHaveText("Completed with errors");
+  await expect(footer).not.toContainText("entries/s");
+  await expect(footer).not.toContainText("Last reported folder");
+});
+
 test("cancels, shows partial results, and replaces the index on a subsequent scan", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 667 });
   await chooseDemo(page);
@@ -80,6 +97,12 @@ test("sorts entries by size by default and supports column sorting and folders-f
   await expect.poll(rowNames).toEqual(["Notes", "Projects", ".preferences"]);
   await page.getByRole("button", { name: "Enter Projects" }).click();
   await expect.poll(rowNames).toEqual(["data.csv", "README.md"]);
+  await page.getByRole("button", { name: /Name/ }).click();
+  await expect.poll(rowNames).toEqual(["README.md", "data.csv"]);
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await expect.poll(rowNames).toEqual(["Notes", "Projects", ".preferences"]);
+  await page.getByRole("button", { name: "Forward", exact: true }).click();
+  await expect.poll(rowNames).toEqual(["README.md", "data.csv"]);
 });
 
 test("keeps directory tree decoupled from table sort and supports direct sibling navigation", async ({ page }) => {
@@ -132,7 +155,7 @@ test("combines scan-wide filters and opens a matching file in its folder", async
     .getByText("9,007,199,254,740,993 B")).toBeVisible();
 });
 
-test("reveals the table page containing an opened search result", async ({ page }) => {
+async function startReportsFixture(page: Page) {
   await page.addInitScript(() => {
     const root: Node = {
       id: 0, parentId: null, name: "Fixture", path: "/Fixture", kind: "directory",
@@ -187,6 +210,45 @@ test("reveals the table page containing an opened search result", async ({ page 
   await page.goto("/");
   await page.getByRole("button", { name: "Choose folder" }).click();
   await page.getByRole("button", { name: "Start scan" }).click();
+}
+
+test("restores each visit's page, scroll and Inspector across history and query previews", async ({ page }) => {
+  await startReportsFixture(page);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("Enter Reports").click();
+  await button("Next").click();
+  await button("report-101.txt").click();
+  await button("Up one level").click();
+  await button("Back").click();
+  await expect(page.getByText("Page 2", { exact: true })).toBeVisible();
+  await expect(button("report-101.txt")).toHaveAttribute("aria-pressed", "true");
+
+  // Keep the Inspector on page two's file while browsing page one.
+  await button("Previous").click();
+  const scroller = page.locator(".table-scroll");
+  await scroller.evaluate((element) => { element.scrollTop = 420; });
+  await button("Back").click();
+  await expect(button("Enter Reports")).toBeVisible();
+  await button("Forward").click();
+  await expect(page.getByText("Page 1", { exact: true })).toBeVisible();
+  await expect(scroller).toHaveJSProperty("scrollTop", 420);
+  const inspector = page.getByRole("complementary", { name: "Inspector" });
+  await expect(inspector.getByText("/Fixture/Reports/report-101.txt")).toBeVisible();
+
+  await button("report-010.txt").click();
+  await button("Search scan").click();
+  await page.getByRole("searchbox", { name: "Name contains" }).fill("101");
+  await button("Search").click();
+  await button("report-101.txt").click();
+  await button("Back").click();
+  await button("Forward").click();
+  await expect(button("report-010.txt")).toHaveAttribute("aria-pressed", "true");
+  await button("Up one level").click();
+  await expect(button("Forward")).toBeDisabled();
+});
+
+test("reveals the table page containing an opened search result", async ({ page }) => {
+  await startReportsFixture(page);
   await page.getByRole("button", { name: "Search scan" }).click();
   await page.getByRole("searchbox", { name: "Name contains" }).fill("report-101.txt");
   await page.getByRole("button", { name: "Search", exact: true }).click();
@@ -296,9 +358,14 @@ test("dismisses re-scan options and keeps the current index through cancellation
   await page.getByRole("button", { name: "Start scan" }).click();
   const status = page.getByRole("contentinfo").getByRole("status");
   await expect(status).toHaveText("Scanning · showing previous scan");
+  const footer = page.getByRole("contentinfo");
+  await expect(footer).toContainText("Last reported folder");
+  await expect(footer).toContainText("entries/s");
   await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible();
   await page.getByRole("button", { name: "Cancel scan" }).click();
   await expect(status).toHaveText("Canceled · showing previous scan");
+  await expect(footer).not.toContainText("Last reported folder");
+  await expect(footer).not.toContainText("entries/s");
   await expect(page.getByRole("complementary", { name: "Inspector" }).getByText("9,007,199,254,740,993 B")).toBeVisible();
 
   await rescan.click();

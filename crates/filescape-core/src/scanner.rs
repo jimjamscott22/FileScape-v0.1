@@ -1086,7 +1086,7 @@ impl Scan {
         id: usize,
         events: impl IntoIterator<Item = DirectoryEvent>,
         cancel: &AtomicBool,
-        report: &mut impl FnMut(Progress),
+        report: &mut impl FnMut(Progress, DirectoryContext<'_>),
     ) {
         let Ok(first_child) = u32::try_from(self.nodes.len()) else {
             record_error(
@@ -1095,7 +1095,7 @@ impl Scan {
                 Some(id),
                 ScanError::Overflow,
             );
-            report(self.progress);
+            report(self.progress, DirectoryContext { scan: self, id });
             return;
         };
         self.nodes[id].first_child = first_child;
@@ -1124,14 +1124,14 @@ impl Scan {
                             Some(id),
                             ScanError::Overflow,
                         );
-                        report(self.progress);
+                        report(self.progress, DirectoryContext { scan: self, id });
                         break;
                     }
                     let name_span = match self.names.push(&name) {
                         Ok(span) => span,
                         Err(error) => {
                             record_error(&mut self.progress, &mut self.nodes, Some(id), error);
-                            report(self.progress);
+                            report(self.progress, DirectoryContext { scan: self, id });
                             continue;
                         }
                     };
@@ -1156,14 +1156,18 @@ impl Scan {
                     self.progress.entries += 1;
                 }
             }
-            report(self.progress);
+            report(self.progress, DirectoryContext { scan: self, id });
         }
         if cancel.load(Ordering::Relaxed) {
             self.nodes[id].set_partial();
         }
     }
 
-    fn walk(&mut self, reader: &DirectoryReader<'_>, report: &mut impl FnMut(Progress)) {
+    fn walk(
+        &mut self,
+        reader: &DirectoryReader<'_>,
+        report: &mut impl FnMut(Progress, DirectoryContext<'_>),
+    ) {
         let cancel = reader.cancel;
         let mut cursor = 0;
         thread::scope(|scope| {
@@ -1248,6 +1252,32 @@ pub fn scan(
     cancel: &AtomicBool,
     mut report: impl FnMut(Progress),
 ) -> Result<Scan, ScanError> {
+    scan_with_directory(root, options, cancel, |progress, _| report(progress))
+}
+
+/// Resolve the reporting directory only when a consumer publishes an update.
+pub struct DirectoryContext<'a> {
+    scan: &'a Scan,
+    id: usize,
+}
+
+impl DirectoryContext<'_> {
+    pub fn display_path(&self) -> String {
+        self.scan
+            .native_path(self.id)
+            .expect("indexed directory path")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Report the directory whose entries are being committed, even when workers read ahead.
+pub fn scan_with_directory(
+    root: &Path,
+    options: Options<'_>,
+    cancel: &AtomicBool,
+    mut report: impl FnMut(Progress, DirectoryContext<'_>),
+) -> Result<Scan, ScanError> {
     let root_metadata =
         fs::symlink_metadata(root).map_err(|error| ScanError::from(error.kind()))?;
     if kind(&root_metadata) != Kind::Directory {
@@ -1277,7 +1307,13 @@ pub fn scan(
         },
         canceled: false,
     };
-    report(index.progress);
+    report(
+        index.progress,
+        DirectoryContext {
+            scan: &index,
+            id: 0,
+        },
+    );
     index.walk(
         &DirectoryReader {
             root,
@@ -1320,6 +1356,33 @@ mod tests {
         stay_on_filesystem: true,
         excluded_names: &[],
     };
+
+    #[test]
+    fn progress_tracks_committed_directories_across_parallel_reads_and_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for name in ["first", "second"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join("item"), [1]).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let mut paths = Vec::new();
+        let index = scan_with_directory(root, OPTIONS, &cancel, |progress, directory| {
+            paths.push(directory.display_path());
+            if progress.logical_bytes == 2 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert!(index.canceled);
+        assert_eq!(paths.len(), 5);
+        assert!(paths[..3]
+            .iter()
+            .all(|path| path == &root.to_string_lossy()));
+        for (path, id) in paths[3..].iter().zip([1, 2]) {
+            assert_eq!(path, &index.node(id).unwrap().path);
+        }
+    }
 
     #[test]
     fn node_record_remains_compact() {
