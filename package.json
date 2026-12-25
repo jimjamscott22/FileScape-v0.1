@@ -6,6 +6,8 @@
   "packageManager": "pnpm@11.25.0",
   "scripts": {
     "dev": "vite",
+    "generate:ipc": "cargo run --locked -p filescape-core --features bindings --example generate_bindings",
+    "check:ipc": "pnpm generate:ipc -- --check",
     "typecheck": "tsc --noEmit",
     "build": "pnpm typecheck && vite build",
     "tauri": "tauri",

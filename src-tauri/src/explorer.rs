@@ -1,7 +1,7 @@
 use filescape_core::{
-    scan_with_directory, ChildSort, Kind, Node, Options, Progress, Scan, ScanError, SearchFilter,
+    ipc::{IndexedQuery, Page, QueryPage, RequestError, Root, ScanOptions, ScanPhase, Status},
+    scan_with_directory, ChildSort, Node, Options, Progress, Scan, ScanError, SearchFilter,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{
@@ -57,77 +57,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RequestError {
-    Busy,
-    InvalidRootToken,
-    UnknownScan,
-    NotReady,
-    InvalidNodeOrPage,
-    PickerUnavailable,
-    WorkerUnavailable,
-    InvalidExclusions,
-    InvalidMinimumBytes,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Root {
-    token: String,
-    path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScanOptions {
-    include_hidden: bool,
-    stay_on_filesystem: bool,
-    excluded_names: Vec<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Status {
-    phase: &'static str,
-    progress: Progress,
-    last_directory: Option<String>,
-    elapsed_ms: u64,
-    root_id: Option<usize>,
-    error: Option<ScanError>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Page {
-    items: Vec<Node>,
-    offset: usize,
-    next_offset: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(
-    tag = "mode",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum IndexedQuery {
-    Search {
-        name: String,
-        extension: String,
-        kind: Option<Kind>,
-        minimum_bytes: Option<String>,
-    },
-    Diagnostics,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueryPage {
-    items: Vec<Node>,
-    next_cursor: Option<usize>,
 }
 
 #[tauri::command]
@@ -293,13 +222,13 @@ pub fn get_scan_status(
     let job = current_job(&explorer, &scan_id)?;
     let update = lock(&job.update);
     let (phase, root_id, error, elapsed) = match &update.result {
-        None => ("scanning", None, None, job.started.elapsed()),
+        None => (ScanPhase::Scanning, None, None, job.started.elapsed()),
         Some(ScanOutcome::Indexed(scan)) if scan.canceled => {
-            ("canceled", Some(0), None, update.elapsed)
+            (ScanPhase::Canceled, Some(0), None, update.elapsed)
         }
-        Some(ScanOutcome::Indexed(_)) => ("completed", Some(0), None, update.elapsed),
-        Some(ScanOutcome::Canceled) => ("canceled", None, None, update.elapsed),
-        Some(ScanOutcome::Failed(error)) => ("failed", None, Some(*error), update.elapsed),
+        Some(ScanOutcome::Indexed(_)) => (ScanPhase::Completed, Some(0), None, update.elapsed),
+        Some(ScanOutcome::Canceled) => (ScanPhase::Canceled, None, None, update.elapsed),
+        Some(ScanOutcome::Failed(error)) => (ScanPhase::Failed, None, Some(*error), update.elapsed),
     };
     Ok(Status {
         phase,

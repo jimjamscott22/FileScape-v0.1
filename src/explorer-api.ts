@@ -1,58 +1,12 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-export type ScanOptions = { includeHidden: boolean; stayOnFilesystem: boolean; excludedNames: string[] };
-export type SortField = "scanOrder" | "name" | "size" | "kind" | "modified";
-export type SortDirection = "asc" | "desc";
-export type ChildSort = { field: SortField; direction: SortDirection; directoriesFirst: boolean };
+import type { ChildSort, IndexedQuery, Node, Page, QueryPage, Root, ScanOptions, SortDirection, Status } from "./ipc.generated";
+
+export type * from "./ipc.generated";
+export type SearchQuery = Extract<IndexedQuery, { mode: "search" }>;
+
 export const defaultSort: ChildSort = { field: "size", direction: "desc", directoriesFirst: false };
 export const directorySort: ChildSort = { field: "name", direction: "asc", directoriesFirst: false };
-
-export type Root = { token: string; path: string };
-export type Node = {
-  id: number;
-  parentId: number | null;
-  name: string;
-  path: string;
-  kind: "directory" | "file" | "symlink" | "special";
-  logicalBytes: string | null;
-  allocatedBytes: string | null;
-  allocatedPartial: boolean;
-  descendantBytes: string | null;
-  modifiedSeconds: string | null;
-  createdSeconds: string | null;
-  accessedSeconds: string | null;
-  permissions: string;
-  fileIdentity: string | null;
-  childCount: number;
-  hasSubdirectories: boolean;
-  partial: boolean;
-  error: string | null;
-};
-export type Progress = {
-  entries: number;
-  logicalBytes: string;
-  errors: number;
-  excluded: number;
-  lastError: string | null;
-};
-export type Status = {
-  phase: "scanning" | "completed" | "canceled" | "failed";
-  progress: Progress;
-  lastDirectory: string | null;
-  rootId: number | null;
-  elapsedMs: number;
-  error: string | null;
-};
-export type Page = { items: Node[]; offset: number; nextOffset: number | null };
-export type SearchQuery = {
-  mode: "search";
-  name: string;
-  extension: string;
-  kind: Node["kind"] | null;
-  minimumBytes: string | null;
-};
-export type IndexedQuery = SearchQuery | { mode: "diagnostics" };
-export type QueryPage = { items: Node[]; nextCursor: number | null };
 
 const native = {
   choose: () => invoke<Root | null>("choose_scan_root"),
@@ -94,7 +48,7 @@ function demoNode(
     childCount: 0, hasSubdirectories: false, partial: false, error: null,
   };
 }
-const fixtures = [
+const fixtures: Node[] = [
   demoNode(0, null, "", undefined, "1764547200"),
   demoNode(1, 0, "/Projects", undefined, "1764547200"),
   demoNode(2, 0, "/Notes", undefined, "1764460800"),
