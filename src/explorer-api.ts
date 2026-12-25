@@ -38,6 +38,7 @@ export type Progress = {
 export type Status = {
   phase: "scanning" | "completed" | "canceled" | "failed";
   progress: Progress;
+  lastDirectory: string | null;
   rootId: number | null;
   elapsedMs: number;
   error: string | null;
@@ -228,9 +229,11 @@ const demo: typeof native = {
     }
     const indexed = Math.max(1, Math.ceil(job.nodes.length * elapsedMs / 1600));
     const nodes = job.nodes.slice(0, indexed);
+    const parentId = nodes.at(-1)?.parentId ?? 0;
     const failures = nodes.filter((entry) => entry.error !== null);
     return {
       phase, elapsedMs, rootId: phase !== "scanning" && job === publishedDemoJob ? 0 : null, error: null,
+      lastDirectory: phase === "scanning" ? nodes.find((node) => node.id === parentId)?.path ?? null : null,
       progress: {
         entries: nodes.length, excluded: fixtures.length - job.nodes.length,
         errors: failures.length, lastError: failures.at(-1)?.error ?? null,

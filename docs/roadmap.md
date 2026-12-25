@@ -50,8 +50,8 @@ This document tracks architectural, UX, and product-direction improvements for F
   - Re-scan the current root with updated options from Rust's retained native path. Dismiss changes before starting, toggle common exclusions, or cancel a replacement scan while keeping the current workspace.
 - [x] **Keyboard-first navigation & row ergonomics**
   - Select anywhere on a row and double-click directories to enter them. Use `↑`/`↓` to select, `Enter` to open a folder, `Backspace` to go up, `Alt+←`/`Alt+→` for history, or `/` to search the scan. Breadcrumb separators and Up one level expose the folder hierarchy.
-- [ ] **Live scan progress detail**
-  - Surface the current directory path being traversed and scan throughput (entries/sec) during long scans.
+- [x] **Live scan progress detail**
+  - Show the last reported folder and average entries per second during scans and re-scans.
 
 ---
 
@@ -71,7 +71,7 @@ The [checks for merge `5fe3a03`](https://github.com/jimjamscott22/FileScape-v0.1
 ## Proposed Phase 2 sequence
 
 1. **Folder history** (implemented here). New folders inherit the current sort. Restore each visit independently, even if the Inspector selection is on another page. Opening a new folder after Back discards forward history. Verify with a multi-page fixture and search previews.
-2. **Live scan progress**. Add an optional display path and an entries-per-second rate to the existing progress UI. For parallel scans, label the path as the most recently reported directory. Keep native paths in Rust and retain the existing update throttle. Test zero elapsed time, cancellation and replacement scans in the core and browser demo.
+2. **Live scan progress** (implemented here). Publish a display path with the throttled counters. Show the average rate once elapsed time reaches 100 ms. Clear both live fields when the scan ends.
 3. **Generated IPC types**. Once the progress fields settle, generate TypeScript definitions from Rust and check for drift in CI. Keep generation independent of desktop libraries. Verify nullability, enum casing and exact byte strings above JavaScript's safe integer limit against both adapters.
 
 Run the repository checks for each milestone. Repeat the packaged smoke tests before release, including a standalone Ubuntu session with default graphics settings.

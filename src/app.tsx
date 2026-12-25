@@ -220,10 +220,16 @@ export function App() {
         {showingPrevious && phase === "failed" && <span role="alert">{errorText(status?.error)}</span>}
         {status && <>
           <span>{number.format(status.progress.entries)} entries</span>
+          {scanning && <span title="Average since scan started">
+            {status.elapsedMs >= 100 ? number.format(Math.round(status.progress.entries * 1000 / status.elapsedMs)) : "—"} entries/s
+          </span>}
           <span>{bytes(status.progress.logicalBytes)} observed</span>
           <span>{number.format(status.progress.errors)} {status.progress.errors === 1 ? "error" : "errors"}{status.progress.lastError && ` · ${errorText(status.progress.lastError)}`}</span>
           <span>{number.format(status.progress.excluded)} excluded</span>
           <span>{(status.elapsedMs / 1000).toFixed(1)} s</span>
+          {scanning && status.lastDirectory && <div className="scan-directory">
+            Last reported folder <bdi title={status.lastDirectory}>{status.lastDirectory}</bdi>
+          </div>}
         </>}
       </footer>
     </div>

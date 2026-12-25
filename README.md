@@ -20,7 +20,7 @@ pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-Choose a folder, review the scan options, and start the scan. Progress shows observed entries and bytes. Canceling preserves the entries already indexed. Use the directory list or table to enter a folder, and select an entry to inspect its details.
+Choose a folder, review the scan options, and start the scan. During a scan or re-scan, the footer shows observed entries and bytes, average entries per second, and the last reported folder. Hover over a shortened folder path to see it in full. Canceling preserves the entries already indexed. Use the directory list or table to enter a folder, and select an entry to inspect its details.
 
 Run `pnpm dev` and open http://localhost:1420 for the labeled browser demo. The demo uses built-in fixtures and requires no native prerequisites.
 

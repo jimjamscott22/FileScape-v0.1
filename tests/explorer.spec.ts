@@ -32,6 +32,23 @@ test("browses a completed scan and inspects an exact 64-bit file size", async ({
   expect(problems).toEqual([]);
 });
 
+test("shows the last reported folder and average scan rate only while scanning", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+  await page.clock.pauseAt(new Date("2026-01-01T00:01:00Z"));
+  await chooseDemo(page);
+  await page.getByRole("button", { name: "Start scan" }).click();
+  const footer = page.getByRole("contentinfo");
+  await expect(footer.getByText("— entries/s")).toBeVisible();
+  await expect(footer.getByTitle("/FileScape Demo", { exact: true })).toBeVisible();
+  await page.clock.fastForward(600);
+  await expect(footer.getByText("10 entries/s")).toBeVisible();
+  await expect(footer.getByTitle("/FileScape Demo/Projects", { exact: true })).toBeVisible();
+  await page.clock.fastForward(1050);
+  await expect(footer.getByRole("status")).toHaveText("Completed with errors");
+  await expect(footer).not.toContainText("entries/s");
+  await expect(footer).not.toContainText("Last reported folder");
+});
+
 test("cancels, shows partial results, and replaces the index on a subsequent scan", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 667 });
   await chooseDemo(page);
@@ -341,9 +358,14 @@ test("dismisses re-scan options and keeps the current index through cancellation
   await page.getByRole("button", { name: "Start scan" }).click();
   const status = page.getByRole("contentinfo").getByRole("status");
   await expect(status).toHaveText("Scanning · showing previous scan");
+  const footer = page.getByRole("contentinfo");
+  await expect(footer).toContainText("Last reported folder");
+  await expect(footer).toContainText("entries/s");
   await expect(page.getByRole("heading", { name: "Projects" })).toBeVisible();
   await page.getByRole("button", { name: "Cancel scan" }).click();
   await expect(status).toHaveText("Canceled · showing previous scan");
+  await expect(footer).not.toContainText("Last reported folder");
+  await expect(footer).not.toContainText("entries/s");
   await expect(page.getByRole("complementary", { name: "Inspector" }).getByText("9,007,199,254,740,993 B")).toBeVisible();
 
   await rescan.click();

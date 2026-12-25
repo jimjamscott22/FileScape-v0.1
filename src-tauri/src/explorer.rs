@@ -1,5 +1,5 @@
 use filescape_core::{
-    scan, ChildSort, Kind, Node, Options, Progress, Scan, ScanError, SearchFilter,
+    scan_with_directory, ChildSort, Kind, Node, Options, Progress, Scan, ScanError, SearchFilter,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,6 +34,7 @@ struct Job {
 
 struct Update {
     progress: Progress,
+    last_directory: Option<String>,
     elapsed: Duration,
     result: Option<ScanOutcome>,
 }
@@ -92,6 +93,7 @@ pub struct ScanOptions {
 pub struct Status {
     phase: &'static str,
     progress: Progress,
+    last_directory: Option<String>,
     elapsed_ms: u64,
     root_id: Option<usize>,
     error: Option<ScanError>,
@@ -207,6 +209,7 @@ pub fn start_scan(
         cancel: AtomicBool::new(false),
         update: Mutex::new(Update {
             progress: Progress::default(),
+            last_directory: None,
             elapsed: Duration::ZERO,
             result: None,
         }),
@@ -220,7 +223,7 @@ pub fn start_scan(
             let mut last = Instant::now();
             let mut ticks = 0usize;
             let mut last_errors = 0usize;
-            let result = scan(
+            let result = scan_with_directory(
                 &worker.root,
                 Options {
                     include_hidden: options.include_hidden,
@@ -228,13 +231,17 @@ pub fn start_scan(
                     excluded_names: &options.excluded_names,
                 },
                 &worker.cancel,
-                |progress| {
+                |progress, directory| {
                     ticks += 1;
                     let error_changed = progress.errors != last_errors;
-                    if (ticks <= 16 || ticks & 63 == 0 || error_changed)
-                        && last.elapsed() >= Duration::from_millis(75)
+                    if ticks == 1
+                        || (ticks <= 16 || ticks & 63 == 0 || error_changed)
+                            && last.elapsed() >= Duration::from_millis(75)
                     {
-                        lock(&worker.update).progress = progress;
+                        let path = directory.display_path();
+                        let mut update = lock(&worker.update);
+                        update.progress = progress;
+                        update.last_directory = Some(path);
                         last_errors = progress.errors;
                         last = Instant::now();
                     }
@@ -242,6 +249,7 @@ pub fn start_scan(
             );
             let mut session = lock(&sessions);
             let mut update = lock(&worker.update);
+            update.last_directory = None;
             update.result = Some(match result {
                 Err(error) => ScanOutcome::Failed(error),
                 Ok(index) => {
@@ -298,6 +306,7 @@ pub fn get_scan_status(
         root_id,
         error,
         progress: update.progress,
+        last_directory: update.last_directory.clone(),
         elapsed_ms: elapsed.as_millis() as u64,
     })
 }

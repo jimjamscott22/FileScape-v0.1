@@ -77,6 +77,8 @@ button.primary:hover:not(:disabled) { background: var(--accent); }
 .scan-options p { flex-basis: 100%; }
 .scan-options label { display: inline-flex; gap: .35rem; align-items: center; }
 .status { background: var(--panel); border-top: 1px solid var(--line); color: var(--muted); font-size: .875rem; }
+.scan-directory { display: flex; flex: 1 0 100%; min-width: 0; gap: .5rem; }
+.scan-directory bdi { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .status span + span { border-left: 1px solid var(--line); padding-left: .65rem; }
 .navigation { border-bottom: 1px solid var(--line); }
 .navigation button { overflow-wrap: anywhere; max-width: 100%; }
