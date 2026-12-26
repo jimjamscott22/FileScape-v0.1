@@ -390,6 +390,14 @@ test("maps storage proportionally and synchronizes map, table, tree, and Inspect
 
   await expect(reference).toBeVisible();
   await expect(map.getByText("4 additional entries in the table.")).toBeVisible();
+  await map.getByText("Other entries", { exact: true }).click();
+  const small = map.getByRole("button", { name: /filesystem.txt.*312 B/ });
+  await small.press("Enter");
+  await expect(table.getByRole("button", { name: "filesystem.txt", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(inspector.getByText("/FileScape Demo/Notes/filesystem.txt")).toBeVisible();
+  await table.getByRole("button", { name: "empty.txt", exact: true }).click();
+  await expect(map.getByRole("button", { name: /empty.txt.*0 B/ })).toHaveAttribute("aria-pressed", "true");
+  await map.getByText("Other entries", { exact: true }).click();
   const referenceBox = (await reference.boundingBox())!;
   const draftBox = (await draft.boundingBox())!;
   expect((referenceBox.width * referenceBox.height) / (draftBox.width * draftBox.height)).toBeCloseTo(12 / 7, 1);

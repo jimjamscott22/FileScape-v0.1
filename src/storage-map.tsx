@@ -107,6 +107,7 @@ function Treemap({ entries, folderSize, childCount, selectedId, onSelect, onOpen
     tiles.push({ entry, size });
     shown += size;
   }
+  const smaller = entries.slice(tiles.length);
   const otherCount = childCount - tiles.length;
   if (folderSize > shown) tiles.push({ entry: null, size: folderSize - shown });
   tiles.sort((a, b) => a.size === b.size ? 0 : a.size > b.size ? -1 : 1);
@@ -139,5 +140,19 @@ function Treemap({ entries, folderSize, childCount, selectedId, onSelect, onOpen
       })}
     </div>
     {otherCount > 0 && <p className="storage-map-note">{counts.format(otherCount)} {otherCount === 1 ? "additional entry" : "additional entries"} in the table.</p>}
+    {smaller.length > 0 && <details className="storage-more">
+      <summary>Other entries</summary>
+      <div className="storage-list">
+        {smaller.map(entry => {
+          const size = entry.descendantBytes ?? entry.logicalBytes;
+          const exact = (entry.partial ? "≥ " : "") + bytes(size);
+          return <button key={entry.id} aria-pressed={entry.id === selectedId}
+            title={entry.name + " · " + exact} onClick={() => onSelect(entry)}
+            onDoubleClick={entry.kind === "directory" ? () => onOpen(entry) : undefined}>
+            <span>{entry.name}</span> {exact}
+          </button>;
+        })}
+      </div>
+    </details>}
   </>;
 }
