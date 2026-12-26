@@ -206,6 +206,7 @@ dd { margin: 0 0 .6rem; overflow-wrap: anywhere; }
   .folder-contents { display: flex; flex-direction: column; }
   .folder-contents > :not(.table-scroll) { flex-shrink: 0; }
   .table-scroll { overflow: auto; min-height: 3rem; }
+  .storage-map ~ .table-scroll { min-height: 10rem; }
   th { position: sticky; top: 0; z-index: 1; background: var(--surface); }
   .breadcrumbs { max-height: 4rem; overflow: auto; }
 }

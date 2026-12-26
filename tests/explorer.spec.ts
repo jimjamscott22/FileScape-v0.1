@@ -421,3 +421,20 @@ test("maps storage proportionally and synchronizes map, table, tree, and Inspect
   await tree.getByRole("button", { name: "Archive", exact: true }).click();
   await expect(map.getByText("No logical bytes were indexed in this folder.")).toBeVisible();
 });
+
+test("browses the Other group independently and reveals a selection on the second table page", async ({ page }) => {
+  await startReportsFixture(page);
+  await page.getByRole("button", { name: "Enter Reports" }).click();
+  await page.getByRole("button", { name: "Storage map", exact: true }).click();
+  const map = page.getByRole("region", { name: "Logical storage by entry" });
+  await map.getByText("Other entries", { exact: true }).click();
+  const next = map.getByRole("button", { name: "Next entries" });
+  for (let i = 0; i < 6; i++) await next.click();
+  await expect(next).toBeDisabled();
+  await expect(map.getByText("97–101 of 101")).toBeVisible();
+  await map.getByRole("button", { name: /report-101.txt/ }).click();
+  await expect(page.getByRole("table").getByRole("button", { name: "report-101.txt" })).toHaveAttribute("aria-pressed", "true");
+  await map.getByRole("button", { name: "Previous entries" }).click();
+  await expect(map.getByRole("button", { name: /report-096.txt/ })).toBeVisible();
+  await expect(page.getByText("Page 2", { exact: true })).toBeVisible();
+});
