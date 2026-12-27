@@ -206,6 +206,7 @@ dd { margin: 0 0 .6rem; overflow-wrap: anywhere; }
   .folder-contents { display: flex; flex-direction: column; }
   .folder-contents > :not(.table-scroll) { flex-shrink: 0; }
   .table-scroll { overflow: auto; min-height: 3rem; }
+  .storage-map ~ .table-scroll { min-height: 10rem; }
   th { position: sticky; top: 0; z-index: 1; background: var(--surface); }
   .breadcrumbs { max-height: 4rem; overflow: auto; }
 }
@@ -231,3 +232,9 @@ textarea {
   width: min(100%, 18rem);
 }
 textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.storage-more { font-size: .82rem; margin-top: .35rem; }
+.storage-more summary { cursor: pointer; color: var(--accent); }
+.storage-list { display: grid; gap: .2rem; max-height: 14vh; overflow: auto; padding: .25rem; }
+.storage-list button { display: flex; justify-content: space-between; gap: .5rem; min-width: 0; white-space: nowrap; }
+.storage-list button span { overflow: hidden; text-overflow: ellipsis; }

@@ -22,6 +22,8 @@ pnpm tauri dev
 
 Choose a folder, review the scan options, and start the scan. During a scan or re-scan, the footer shows observed entries and bytes, average entries per second, and the last reported folder. Hover over a shortened folder path to see it in full. Canceling preserves the entries already indexed. Use the directory list or table to enter a folder, and select an entry to inspect its details.
 
+Open **Storage map** to compare logical sizes across the folder. Expand **Other entries** to browse items without individual tiles, including zero-byte files. Selecting an entry reveals it in the sorted table and Inspector. Double-click a folder to enter it.
+
 Run `pnpm dev` and open http://localhost:1420 for the labeled browser demo. The demo uses built-in fixtures and requires no native prerequisites.
 
 ## Shared IPC types

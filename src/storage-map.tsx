@@ -71,13 +71,16 @@ export function StorageMap({ scanId, folder, selected, onSelect, onOpen, describ
       {size === 0n ? <p role="status">No logical bytes were indexed in this folder.</p>
         : problem ? <p className="alert" role="alert">{problem}</p>
         : entries === null ? <p role="status">Loading storage map…</p>
-        : <Treemap entries={entries} folderSize={size} childCount={folder.childCount} selectedId={selected.id}
+        : <Treemap scanId={scanId} folderId={folder.id} describeError={describeError} entries={entries} folderSize={size} childCount={folder.childCount} selectedId={selected.id}
             onSelect={onSelect} onOpen={onOpen} />}
     </section>
   );
 }
 
-function Treemap({ entries, folderSize, childCount, selectedId, onSelect, onOpen }: {
+function Treemap({ scanId, folderId, describeError, entries, folderSize, childCount, selectedId, onSelect, onOpen }: {
+  scanId: string;
+  folderId: number;
+  describeError: (error: unknown) => string;
   entries: Node[];
   folderSize: bigint;
   childCount: number;
@@ -85,6 +88,7 @@ function Treemap({ entries, folderSize, childCount, selectedId, onSelect, onOpen
   onSelect: (entry: Node) => void;
   onOpen: (entry: Node) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const container = useRef<HTMLDivElement>(null);
   const [bounds, setBounds] = useState({ width: 600, height: 220 });
 
@@ -107,6 +111,7 @@ function Treemap({ entries, folderSize, childCount, selectedId, onSelect, onOpen
     tiles.push({ entry, size });
     shown += size;
   }
+  const visibleCount = tiles.length;
   const otherCount = childCount - tiles.length;
   if (folderSize > shown) tiles.push({ entry: null, size: folderSize - shown });
   tiles.sort((a, b) => a.size === b.size ? 0 : a.size > b.size ? -1 : 1);
@@ -139,5 +144,56 @@ function Treemap({ entries, folderSize, childCount, selectedId, onSelect, onOpen
       })}
     </div>
     {otherCount > 0 && <p className="storage-map-note">{counts.format(otherCount)} {otherCount === 1 ? "additional entry" : "additional entries"} in the table.</p>}
+    {otherCount > 0 && <details className="storage-more" onToggle={event => setExpanded(event.currentTarget.open)}>
+      <summary>Other entries</summary>
+      {expanded && <OtherEntries scanId={scanId} folderId={folderId} start={visibleCount} count={otherCount}
+        selectedId={selectedId} onSelect={onSelect} onOpen={onOpen} describeError={describeError} />}
+    </details>}
+  </>;
+}
+
+function OtherEntries({ scanId, folderId, start, count, selectedId, onSelect, onOpen, describeError }: {
+  scanId: string;
+  folderId: number;
+  start: number;
+  count: number;
+  selectedId: number;
+  onSelect: (entry: Node) => void;
+  onOpen: (entry: Node) => void;
+  describeError: (error: unknown) => string;
+}) {
+  const [offset, setOffset] = useState(0);
+  const [smaller, setSmaller] = useState<Node[] | null>(null);
+  const [problem, setProblem] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    setProblem("");
+    setSmaller(null);
+    // Use the same descending size order as the tiles, independent of table sorting.
+    explorer.children(scanId, folderId, start + offset, tileLimit).then(page => {
+      if (active) setSmaller(page.items);
+    }, error => { if (active) setProblem(describeError(error)); });
+    return () => { active = false; };
+  }, [scanId, folderId, start, offset, describeError]);
+
+  return <>
+    {count > tileLimit && <nav aria-label="Other entry pages" className="storage-map-actions">
+      <button disabled={!offset} onClick={() => setOffset(offset - tileLimit)}>Previous entries</button>
+      <span>{counts.format(offset + 1)}–{counts.format(Math.min(offset + tileLimit, count))} of {counts.format(count)}</span>
+      <button disabled={offset + tileLimit >= count} onClick={() => setOffset(offset + tileLimit)}>Next entries</button>
+    </nav>}
+    {problem ? <p role="alert">{problem}</p> : !smaller ? <p role="status">Loading entries…</p> :
+      <div className="storage-list">
+        {smaller.map(entry => {
+          const size = entry.descendantBytes ?? entry.logicalBytes;
+          const exact = (entry.partial ? "≥ " : "") + bytes(size);
+          return <button key={entry.id} aria-pressed={entry.id === selectedId}
+            title={entry.name + " · " + exact} onClick={() => onSelect(entry)}
+            onDoubleClick={entry.kind === "directory" ? () => onOpen(entry) : undefined}>
+            <span>{entry.name}</span> {exact}
+          </button>;
+        })}
+      </div>}
   </>;
 }
