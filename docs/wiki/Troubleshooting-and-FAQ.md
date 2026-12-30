@@ -2,10 +2,12 @@
 
 ## The window is blank under WSLg
 
-In testing, the Ubuntu package under WSLg showed a blank window until it was run on X11 with this environment variable set:
+In testing, the Ubuntu package under WSLg showed a blank window until it was run on X11 with `WEBKIT_DISABLE_DMABUF_RENDERER` set to `1`. Set it in the Ubuntu terminal, not in PowerShell, and then start FileScape from that same terminal.
+
+**Ubuntu only (bash), including Ubuntu under WSLg**
 
 ```sh
-WEBKIT_DISABLE_DMABUF_RENDERER=1
+export WEBKIT_DISABLE_DMABUF_RENDERER=1
 ```
 
 Rendering on a standalone Ubuntu desktop session has not been confirmed yet. If you see a blank window there, please [open an issue](https://github.com/jimjamscott22/FileScape-v0.1/issues) with your Ubuntu version, session type (Xorg or Wayland) and graphics hardware.
