@@ -7,6 +7,10 @@ import {
   demoMode,
   directorySort,
   explorer,
+  type ChangeKind,
+  type ChangePage,
+  type ChangeSort,
+  type ChangeSummary,
   type ChildSort,
   type IndexedQuery,
   type Node,
@@ -249,7 +253,7 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
   const trail = visit?.trail ?? [];
   const [sort, setSort] = useState<ChildSort>(defaultSort);
   const [selected, setSelected] = useState<Node | null>(null);
-  const [view, setView] = useState<IndexedQuery["mode"] | null>(null);
+  const [view, setView] = useState<IndexedQuery["mode"] | "changes" | null>(null);
   const [mapOpen, setMapOpen] = useState(false);
   const [problem, setProblem] = useState("");
   const workspace = useRef<HTMLElement>(null);
@@ -368,6 +372,8 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
             onClick={() => showQuery(view === "search" ? null : "search")}>Search scan</button>
           <button disabled={!folder} aria-pressed={view === "diagnostics"}
             onClick={() => showQuery(view === "diagnostics" ? null : "diagnostics")}>Errors &amp; skipped</button>
+          <button disabled={!folder} aria-pressed={view === "changes"}
+            onClick={() => showQuery(view === "changes" ? null : "changes")}>Changes</button>
         </div>
       </nav>
       {problem && <p className="alert" role="alert">{problem}</p>}
@@ -380,7 +386,7 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
             selected={inspected}
             onNavigate={navigate}
           />}
-          contents={view ? <ScanQueryPanel
+          contents={view === "changes" ? <ScanChanges scanId={scanId} navigate={navigate} /> : view ? <ScanQueryPanel
             key={view}
             mode={view}
             scanId={scanId}
@@ -419,6 +425,110 @@ type QueryActions = {
   onSelect: (entry: Node) => void;
   navigate: (trail: Node[], entry: Node) => void;
 };
+
+const changeLabels: Record<ChangeKind, string> = { added: "Added", removed: "Removed", resized: "Resized" };
+
+function signedBytes(value: string | null) {
+  return (value !== null && BigInt(value) > 0n ? "+" : "") + bytes(value);
+}
+
+function ScanChanges({ scanId, navigate }: Pick<QueryActions, "scanId" | "navigate">) {
+  const [filter, setFilter] = useState<ChangeKind | "">("");
+  const [sort, setSort] = useState<ChangeSort>("logical");
+  const [cursors, setCursors] = useState([0]);
+  const [page, setPage] = useState<ChangePage | null | undefined>();
+  const [summary, setSummary] = useState<ChangeSummary | null>(null);
+  const [problem, setProblem] = useState("");
+  const [opening, setOpening] = useState(false);
+  const jump = useRef<AbortController | null>(null);
+  const cursor = cursors.at(-1)!;
+
+  useEffect(() => {
+    let active = true;
+    explorer.changes(scanId, filter || null, sort, cursor, pageSize).then((result) => {
+      if (!active) return;
+      setPage(result);
+      setSummary(result?.summary ?? null);
+    }, (error) => { if (active) setProblem(errorText(error)); });
+    return () => { active = false; };
+  }, [scanId, filter, sort, cursor]);
+
+  useEffect(() => () => jump.current?.abort(), []);
+
+  function changePage(next: number[]) {
+    setProblem("");
+    setPage(undefined);
+    setCursors(next);
+  }
+
+  async function openLocation(nodeId: number) {
+    const request = new AbortController();
+    jump.current = request;
+    setOpening(true);
+    setProblem("");
+    try {
+      const entry = await explorer.details(scanId, nodeId);
+      if (entry.parentId === null || request.signal.aborted) return;
+      const trail = await explorer.directoryTrail(scanId, entry.parentId);
+      if (!request.signal.aborted) navigate(trail, entry);
+    } catch (error) {
+      if (!request.signal.aborted) setProblem(errorText(error));
+    } finally {
+      if (!request.signal.aborted) setOpening(false);
+    }
+  }
+
+  return <section className="contents" aria-labelledby="scan-changes">
+    <h1 id="scan-changes">Changes since previous scan</h1>
+    {page === null && <p role="status">Rescan this folder with the same scan settings to compare.</p>}
+    {summary && <>
+      <p>{number.format(summary.total)} file {summary.total === 1 ? "change" : "changes"}</p>
+      <dl className="change-totals">
+        <div><dt>Logical total change</dt><dd>{signedBytes(summary.logicalDelta)}</dd></div>
+        <div><dt>Allocated total change</dt><dd>{signedBytes(summary.allocatedDelta)}</dd></div>
+      </dl>
+      <p className="muted">The allocated total counts hard-linked files once.</p>
+      {summary.partial && <p>Some folders could not be fully scanned. Only verified file changes are shown.</p>}
+      {summary.total > 0 && <div className="query-form" role="group" aria-label="Change filters">
+        <label>Change type<select value={filter} disabled={opening} onChange={(event) => {
+          setFilter(event.target.value as ChangeKind | "");
+          changePage([0]);
+        }}>
+          <option value="">All changes</option>
+          {Object.entries(changeLabels).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
+        </select></label>
+        <label>Sort by<select value={sort} disabled={opening} onChange={(event) => {
+          setSort(event.target.value as ChangeSort);
+          changePage([0]);
+        }}>
+          <option value="logical">Largest logical change</option>
+          <option value="allocated">Largest allocated change</option>
+        </select></label>
+      </div>}
+    </>}
+    {problem && <p className="alert" role="alert">{problem}</p>}
+    {page === undefined && !problem && <p role="status">Loading changes…</p>}
+    {page?.items.length === 0 && <p role="status">{filter ? "No changes of this type." : "No file changes found."}</p>}
+    {page && page.items.length > 0 && <ul className="query-results" aria-label="File changes">
+      {page.items.map((row, position) => <li key={cursor + position}>
+        <div className="query-result">
+          <strong>{changeLabels[row.kind]}</strong>
+          {row.nodeId !== null && <button disabled={opening} onClick={() => void openLocation(row.nodeId!)}>Go to location</button>}
+        </div>
+        <p className="path">{row.path}</p>
+        <dl className="change-totals">
+          <div><dt>Logical</dt><dd>{signedBytes(row.logicalDelta)}</dd></div>
+          <div><dt>Allocated</dt><dd>{signedBytes(row.allocatedDelta)}</dd></div>
+        </dl>
+      </li>)}
+    </ul>}
+    {(cursors.length > 1 || page?.nextCursor != null) && <nav className="pagination" aria-label="Change pages">
+      <button disabled={cursors.length === 1 || opening} onClick={() => changePage(cursors.slice(0, -1))}>Previous</button>
+      <span>Page {number.format(cursors.length)}</span>
+      <button disabled={page?.nextCursor == null || opening} onClick={() => changePage([...cursors, page!.nextCursor!])}>Next</button>
+    </nav>}
+  </section>;
+}
 
 function ScanQueryPanel({ mode, excluded, ...actions }: QueryActions & {
   mode: IndexedQuery["mode"];

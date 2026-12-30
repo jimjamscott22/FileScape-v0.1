@@ -144,6 +144,9 @@ button.primary:hover:not(:disabled) { background: var(--accent); }
 .query-results li { border-bottom: 1px solid var(--line); padding-block: .5rem; }
 .query-result { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .35rem; }
 .query-results p { margin: .25rem 0 0; }
+.change-totals { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin: .5rem 0; }
+.change-totals dt { font-size: .875rem; color: var(--muted); }
+.change-totals dd { margin: .15rem 0 0; font-variant-numeric: tabular-nums; }
 .sort-toggle { display: inline-flex; align-items: center; gap: .35rem; color: var(--muted); font-size: .875rem; cursor: pointer; }
 .tree { list-style: none; padding-left: .75rem; margin: 0; }
 .tree-root { padding-left: 0; }

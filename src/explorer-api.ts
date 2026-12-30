@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-import type { ChildSort, IndexedQuery, Node, Page, QueryPage, Root, ScanOptions, SortDirection, Status } from "./ipc.generated";
+import type { ChangePage, ChangeRow, ChangeSort, ChildSort, IndexedQuery, Node, Page, QueryPage, Root, ScanOptions, SortDirection, Status } from "./ipc.generated";
 
 export type * from "./ipc.generated";
 export type SearchQuery = Extract<IndexedQuery, { mode: "search" }>;
@@ -21,6 +21,8 @@ const native = {
   details: (scanId: string, nodeId: number) => invoke<Node>("get_node_details", { scanId, nodeId }),
   query: (scanId: string, query: IndexedQuery, cursor: number, limit: number) =>
     invoke<QueryPage>("query_index", { scanId, query, cursor, limit }),
+  changes: (scanId: string, filter: ChangeRow["kind"] | null, sort: ChangeSort, cursor: number, limit: number) =>
+    invoke<ChangePage | null>("get_changes", { scanId, filter, sort, cursor, limit }),
   directoryTrail: (scanId: string, nodeId: number) => invoke<Node[]>("get_directory_trail", { scanId, nodeId }),
 };
 
@@ -131,7 +133,16 @@ function compareDemoNodes(a: Node, b: Node, sort: ChildSort) {
 }
 
 let demoSequence = 0;
-type DemoJob = { id: string; started: number; canceledAt: number | null; nodes: Node[] };
+type DemoJob = {
+  id: string;
+  started: number;
+  canceledAt: number | null;
+  nodes: Node[];
+  excluded: number;
+  scope: string;
+  revised: boolean;
+  comparison: Omit<ChangePage, "nextCursor"> | null;
+};
 let demoJob: DemoJob | undefined;
 let publishedDemoJob: DemoJob | undefined;
 let pendingDemoToken: string | null = null;
@@ -147,6 +158,41 @@ function jobFor(id: string) {
   throw new Error("Unknown scan");
 }
 
+function compareDemoScans(before: Node[], after: Node[]): DemoJob["comparison"] {
+  const previous = new Map(before.filter((entry) => entry.kind === "file").map((entry) => [entry.path, entry]));
+  const items: ChangeRow[] = [];
+  for (const entry of after) {
+    if (entry.kind !== "file") continue;
+    const prior = previous.get(entry.path);
+    previous.delete(entry.path);
+    const logical = BigInt(entry.logicalBytes!) - BigInt(prior?.logicalBytes ?? 0);
+    const allocated = BigInt(entry.allocatedBytes!) - BigInt(prior?.allocatedBytes ?? 0);
+    if (!prior || logical !== 0n || allocated !== 0n) {
+      items.push({
+        kind: prior ? "resized" : "added",
+        path: entry.path, nodeId: entry.id,
+        logicalDelta: logical.toString(), allocatedDelta: allocated.toString(),
+      });
+    }
+  }
+  for (const entry of previous.values()) {
+    items.push({
+      kind: "removed", path: entry.path, nodeId: null,
+      logicalDelta: (-BigInt(entry.logicalBytes!)).toString(),
+      allocatedDelta: (-BigInt(entry.allocatedBytes!)).toString(),
+    });
+  }
+  const partial = [...before, ...after].some((entry) => entry.partial);
+  const totalDelta = (field: "logicalBytes" | "allocatedBytes") => {
+    const sum = (nodes: Node[]) => nodes.reduce((total, entry) => total + BigInt(entry[field] ?? 0), 0n);
+    return partial ? null : (sum(after) - sum(before)).toString();
+  };
+  return {
+    items,
+    summary: { total: items.length, partial, logicalDelta: totalDelta("logicalBytes"), allocatedDelta: totalDelta("allocatedBytes") },
+  };
+}
+
 const demo: typeof native = {
   choose: async () => stageDemoRoot(),
   prepareRescan: async (id) => {
@@ -159,8 +205,17 @@ const demo: typeof native = {
     if (options.excludedNames.length > 64 || options.excludedNames.some((name) => !name || new TextEncoder().encode(name).length > 1024 || name.includes("/") || name.includes("\\") || name.includes("\0"))) {
       throw new Error("Enter up to 64 plain entry names, without path separators");
     }
+    const scope = JSON.stringify([options.includeHidden, options.stayOnFilesystem, [...new Set(options.excludedNames)].sort()]);
+    const baseline = publishedDemoJob?.scope === scope && publishedDemoJob.canceledAt === null ? publishedDemoJob : undefined;
+    const revised = baseline ? !baseline.revised : false;
+    const entries = revised ? [
+      ...fixtures.filter((node) => node.id !== 7).map((node) => node.id === 5
+        ? { ...node, logicalBytes: "9007199259983873", allocatedBytes: "134221824" }
+        : node.id === 11 ? demoNode(11, 2, "/Notes/field-recording.wav", "1048576") : node),
+      demoNode(15, 1, "/Projects/export.zip", "2097152"),
+    ] : fixtures;
     const excluded = new Set<number>();
-    const nodes = fixtures.filter((node) => {
+    const nodes = entries.filter((node) => {
       const skip = node.parentId !== null && (excluded.has(node.parentId)
         || options.excludedNames.includes(node.name)
         || (!options.includeHidden && node.name.startsWith(".")));
@@ -170,7 +225,8 @@ const demo: typeof native = {
     pendingDemoToken = null;
     demoJob = {
       id: token, started: performance.now(), canceledAt: null,
-      nodes,
+      nodes, excluded: excluded.size, scope, revised,
+      comparison: baseline ? compareDemoScans(baseline.nodes, nodes) : null,
     };
     return demoJob.id;
   },
@@ -189,7 +245,7 @@ const demo: typeof native = {
       phase, elapsedMs, rootId: phase !== "scanning" && job === publishedDemoJob ? 0 : null, error: null,
       lastDirectory: phase === "scanning" ? nodes.find((node) => node.id === parentId)?.path ?? null : null,
       progress: {
-        entries: nodes.length, excluded: fixtures.length - job.nodes.length,
+        entries: nodes.length, excluded: job.excluded,
         errors: failures.length, lastError: failures.at(-1)?.error ?? null,
         logicalBytes: nodes.reduce((total, node) => total + BigInt(node.logicalBytes ?? 0), 0n).toString(),
       },
@@ -197,7 +253,7 @@ const demo: typeof native = {
   },
   cancel: async (id) => {
     const job = jobFor(id);
-    job.canceledAt ??= performance.now();
+    if ((await demo.status(id)).phase === "scanning") job.canceledAt = performance.now();
   },
   children: async (id, nodeId, offset, limit, sort = defaultSort, revealId) => {
     const nodes = await demoIndex(id);
@@ -237,6 +293,21 @@ const demo: typeof native = {
       return name.includes(asciiLower(query.name)) && (!query.extension || (dot > 0 && name.slice(dot + 1) === asciiLower(query.extension)));
     });
     return { items: entries.slice(0, limit), nextCursor: entries[limit]?.id ?? null };
+  },
+  changes: async (id, filter, sort, cursor, limit) => {
+    const comparison = jobFor(id).comparison;
+    if (!comparison) return null;
+    const magnitude = (row: ChangeRow) => {
+      const value = sort === "logical" ? row.logicalDelta : row.allocatedDelta;
+      if (value === null) return null;
+      const count = BigInt(value);
+      return (count < 0n ? -count : count).toString();
+    };
+    const items = comparison.items
+      .filter((row) => filter === null || row.kind === filter)
+      .sort((a, b) => cmpOptionalBigInt(magnitude(a), magnitude(b), "desc"));
+    const end = cursor + limit;
+    return { summary: comparison.summary, items: items.slice(cursor, end), nextCursor: end < items.length ? end : null };
   },
   directoryTrail: async (id, nodeId) => {
     const nodes = await demoIndex(id);

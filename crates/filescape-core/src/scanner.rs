@@ -17,6 +17,9 @@ use std::{
 
 use crate::storage::{self, StorageMetadata};
 
+mod comparison;
+pub use comparison::Comparison;
+
 const FLAG_PARTIAL: u16 = 1 << 0;
 const FLAG_HAS_ALLOCATED: u16 = 1 << 1;
 const FLAG_HAS_MODIFIED: u16 = 1 << 2;
@@ -26,6 +29,8 @@ const FLAG_HAS_IDENTITY: u16 = 1 << 5;
 const FLAG_HAS_SUBDIRS: u16 = 1 << 6;
 const FLAG_MAY_SHARE_ALLOCATION: u16 = 1 << 7;
 const FLAG_ALLOCATED_PARTIAL: u16 = 1 << 8;
+// Unlike FLAG_PARTIAL, this flag does not propagate from descendants.
+const FLAG_INCOMPLETE_LISTING: u16 = 1 << 9;
 
 type FileKey = (u16, u128);
 
@@ -1100,6 +1105,7 @@ impl Scan {
         report: &mut impl FnMut(Progress, DirectoryContext<'_>),
     ) {
         let Ok(first_child) = u32::try_from(self.nodes.len()) else {
+            self.nodes[id].flags |= FLAG_INCOMPLETE_LISTING;
             record_error(
                 &mut self.progress,
                 &mut self.nodes,
@@ -1119,16 +1125,19 @@ impl Scan {
             }
             match event {
                 DirectoryEvent::Error(error) => {
+                    self.nodes[id].flags |= FLAG_INCOMPLETE_LISTING;
                     record_error(&mut self.progress, &mut self.nodes, Some(id), error);
                 }
                 DirectoryEvent::Excluded { partial } => {
                     if partial {
+                        self.nodes[id].flags |= FLAG_INCOMPLETE_LISTING;
                         self.nodes[id].set_partial();
                     }
                     self.progress.excluded += 1;
                 }
                 DirectoryEvent::Entry(name, mut child, device) => {
                     if self.nodes.len() >= u32::MAX as usize {
+                        self.nodes[id].flags |= FLAG_INCOMPLETE_LISTING;
                         record_error(
                             &mut self.progress,
                             &mut self.nodes,
@@ -1141,6 +1150,7 @@ impl Scan {
                     let name_span = match self.names.push(&name) {
                         Ok(span) => span,
                         Err(error) => {
+                            self.nodes[id].flags |= FLAG_INCOMPLETE_LISTING;
                             record_error(&mut self.progress, &mut self.nodes, Some(id), error);
                             report(self.progress, DirectoryContext { scan: self, id });
                             continue;
@@ -1367,6 +1377,133 @@ mod tests {
         stay_on_filesystem: true,
         excluded_names: &[],
     };
+
+    #[test]
+    fn compares_file_presence_and_sizes_with_stable_filtered_pages() {
+        use crate::ipc::{ChangeKind, ChangeSort};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/grow"), b"x").unwrap();
+        fs::write(root.join("shrink"), b"123").unwrap();
+        fs::write(root.join("removed"), []).unwrap();
+        let cancel = AtomicBool::new(false);
+        let before = scan(root, OPTIONS, &cancel, |_| {}).unwrap();
+
+        fs::write(root.join("nested/grow"), b"123456").unwrap();
+        fs::write(root.join("shrink"), b"1").unwrap();
+        fs::remove_file(root.join("removed")).unwrap();
+        fs::write(root.join("added"), []).unwrap();
+        let after = scan(root, OPTIONS, &cancel, |_| {}).unwrap();
+        let comparison = Comparison::between(&before, &after, &cancel).unwrap();
+        let page = comparison
+            .page(&after, None, ChangeSort::Logical, 0, 1)
+            .unwrap();
+        assert_eq!(page.summary.total, 4);
+        assert_eq!(page.summary.logical_delta.as_deref(), Some("3"));
+        assert!(!page.summary.partial);
+        assert_eq!(page.items[0].logical_delta, "5");
+        assert_eq!(
+            after.native_path(page.items[0].node_id.unwrap()),
+            Some(root.join("nested/grow"))
+        );
+        let second = comparison
+            .page(
+                &after,
+                Some(ChangeKind::Resized),
+                ChangeSort::Logical,
+                page.next_cursor.unwrap(),
+                1,
+            )
+            .unwrap();
+        assert_eq!(second.items[0].logical_delta, "-2");
+        assert_eq!(second.next_cursor, None);
+        for (kind, name, has_node) in [
+            (ChangeKind::Added, "added", true),
+            (ChangeKind::Removed, "removed", false),
+        ] {
+            let filtered = comparison
+                .page(&after, Some(kind), ChangeSort::Allocated, 0, 1)
+                .unwrap();
+            assert_eq!(filtered.items[0].path, root.join(name).to_string_lossy());
+            assert_eq!(filtered.items[0].logical_delta, "0");
+            assert_eq!(filtered.items[0].node_id.is_some(), has_node);
+            assert_eq!(filtered.next_cursor, None);
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(Comparison::between(&before, &after, &cancel).is_none());
+    }
+
+    #[test]
+    fn an_incomplete_listing_suppresses_unverified_additions_and_removals() {
+        use crate::ipc::{ChangeKind, ChangeSort};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let gone = root.join("gone");
+        fs::create_dir(&gone).unwrap();
+        fs::write(gone.join("item"), b"x").unwrap();
+        fs::write(root.join("observed"), b"x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let before = scan(root, OPTIONS, &cancel, |_| {}).unwrap();
+
+        fs::write(root.join("observed"), b"xy").unwrap();
+        let mut removed = false;
+        let after = scan(root, OPTIONS, &cancel, |progress| {
+            if progress.entries == 3 && !removed {
+                fs::remove_dir_all(&gone).unwrap();
+                removed = true;
+            }
+        })
+        .unwrap();
+
+        for (old, new, expected) in [(&before, &after, "1"), (&after, &before, "-1")] {
+            let comparison = Comparison::between(old, new, &cancel).unwrap();
+            let page = comparison
+                .page(new, None, ChangeSort::Logical, 0, 10)
+                .unwrap();
+            assert!(page.summary.partial);
+            assert_eq!(page.summary.logical_delta, None);
+            assert_eq!(page.summary.allocated_delta, None);
+            assert_eq!(page.summary.total, 1);
+            assert_eq!(page.items[0].kind, ChangeKind::Resized);
+            assert_eq!(page.items[0].logical_delta, expected);
+            assert_eq!(page.items[0].path, root.join("observed").to_string_lossy());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compares_native_names_and_deduplicates_allocated_totals() {
+        use crate::ipc::{ChangeKind, ChangeSort};
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let original = root.join(OsStr::from_bytes(b"file-\xff"));
+        let visually_identical = root.join(OsStr::from_bytes(b"file-\xfe"));
+        fs::write(&original, [1; 4096]).unwrap();
+        fs::write(&visually_identical, [1; 2]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let before = scan(root, OPTIONS, &cancel, |_| {}).unwrap();
+        let alias = root.join("alias");
+        fs::hard_link(&original, &alias).unwrap();
+        let after = scan(root, OPTIONS, &cancel, |_| {}).unwrap();
+
+        let comparison = Comparison::between(&before, &after, &cancel).unwrap();
+        let page = comparison
+            .page(&after, None, ChangeSort::Allocated, 0, 10)
+            .unwrap();
+        assert_eq!(page.summary.total, 1);
+        assert_eq!(page.summary.logical_delta.as_deref(), Some("4096"));
+        assert_eq!(page.summary.allocated_delta.as_deref(), Some("0"));
+        assert_eq!(page.items[0].kind, ChangeKind::Added);
+        assert_eq!(
+            after.native_path(page.items[0].node_id.unwrap()),
+            Some(alias)
+        );
+    }
 
     #[test]
     fn progress_tracks_committed_directories_across_parallel_reads_and_cancellation() {

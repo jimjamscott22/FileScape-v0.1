@@ -422,6 +422,70 @@ test("maps storage proportionally and synchronizes map, table, tree, and Inspect
   await expect(map.getByText("No logical bytes were indexed in this folder.")).toBeVisible();
 });
 
+test("compares completed rescans and keeps changes visible when a replacement is canceled", async ({ page }) => {
+  await chooseDemo(page);
+  await page.getByRole("button", { name: "Start scan" }).click();
+  const changes = page.getByRole("button", { name: "Changes", exact: true });
+  const rescan = page.getByRole("button", { name: "Re-scan current root" });
+  const status = page.getByRole("contentinfo").getByRole("status");
+  await expect(status).toHaveText("Completed with errors");
+  await changes.click();
+  await expect(page.getByText("Rescan this folder with the same scan settings to compare.")).toBeVisible();
+
+  await rescan.click();
+  await page.getByRole("button", { name: "Start scan" }).click();
+  await expect(status).toHaveText("Completed with errors");
+  const panel = page.getByRole("region", { name: "Changes since previous scan" });
+  if (!(await panel.isVisible())) await changes.click();
+  const rows = panel.getByRole("list", { name: "File changes" }).getByRole("listitem");
+  await expect(panel.getByText("Some folders could not be fully scanned. Only verified file changes are shown.")).toBeVisible();
+  await expect(rows).toHaveCount(4);
+  await expect(rows.first()).toContainText("data.csv");
+  await panel.getByLabel("Sort by").selectOption("allocated");
+  await expect(rows.first()).toContainText("field-recording.wav");
+  await panel.getByLabel("Change type").selectOption("removed");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("empty.txt");
+  await expect(rows.first().getByRole("button")).toHaveCount(0);
+
+  await rescan.click();
+  await page.getByRole("button", { name: "Start scan" }).click();
+  await expect(status).toHaveText("Scanning · showing previous scan");
+  await page.getByRole("button", { name: "Cancel scan" }).click();
+  await expect(status).toHaveText("Canceled · showing previous scan");
+  await expect(rows.first()).toContainText("empty.txt");
+  await panel.getByLabel("Change type").selectOption("added");
+  await rows.first().getByRole("button", { name: "Go to location" }).click();
+  await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Inspector" })).toContainText("export.zip");
+});
+
+test("shows an exact logical delta and requires matching scan options", async ({ page }) => {
+  await chooseDemo(page);
+  const exclusions = page.getByRole("textbox", { name: "Exclude names (one per line)" });
+  await exclusions.fill("Archive");
+  const start = page.getByRole("button", { name: "Start scan" });
+  const rescan = page.getByRole("button", { name: "Re-scan current root" });
+  const status = page.getByRole("contentinfo").getByRole("status");
+  await start.click();
+  await expect(status).toHaveText("Completed");
+  await rescan.click();
+  await expect(exclusions).toHaveValue("Archive");
+  await start.click();
+  await expect(status).toHaveText("Completed");
+  const changes = page.getByRole("button", { name: "Changes", exact: true });
+  await changes.click();
+  const panel = page.getByRole("region", { name: "Changes since previous scan" });
+  await expect(panel.getByText("+4,194,304 B", { exact: true })).toBeVisible();
+
+  await rescan.click();
+  await exclusions.fill("Archive\nProjects");
+  await start.click();
+  await expect(status).toHaveText("Completed");
+  if (!(await panel.isVisible())) await changes.click();
+  await expect(panel.getByText("Rescan this folder with the same scan settings to compare.")).toBeVisible();
+});
+
 test("browses the Other group independently and reveals a selection on the second table page", async ({ page }) => {
   await startReportsFixture(page);
   await page.getByRole("button", { name: "Enter Reports" }).click();

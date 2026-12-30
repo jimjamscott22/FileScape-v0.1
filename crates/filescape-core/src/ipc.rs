@@ -26,7 +26,7 @@ pub struct Root {
 }
 
 #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanOptions {
     pub include_hidden: bool,
@@ -88,5 +88,52 @@ pub enum IndexedQuery {
 #[serde(rename_all = "camelCase")]
 pub struct QueryPage {
     pub items: Vec<Node>,
+    pub next_cursor: Option<usize>,
+}
+
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeKind {
+    Added,
+    Removed,
+    Resized,
+}
+
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeSort {
+    Logical,
+    Allocated,
+}
+
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSummary {
+    pub logical_delta: Option<String>,
+    pub allocated_delta: Option<String>,
+    pub partial: bool,
+    pub total: usize,
+}
+
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRow {
+    pub path: String,
+    pub kind: ChangeKind,
+    pub node_id: Option<usize>,
+    pub logical_delta: String,
+    pub allocated_delta: Option<String>,
+}
+
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePage {
+    pub summary: ChangeSummary,
+    pub items: Vec<ChangeRow>,
     pub next_cursor: Option<usize>,
 }

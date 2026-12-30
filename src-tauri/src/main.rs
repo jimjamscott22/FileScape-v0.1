@@ -16,6 +16,7 @@ fn main() {
             explorer::get_directories,
             explorer::get_node_details,
             explorer::query_index,
+            explorer::get_changes,
             explorer::get_directory_trail,
         ])
         .run(tauri::generate_context!())

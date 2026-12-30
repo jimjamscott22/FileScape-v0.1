@@ -1,5 +1,8 @@
 use filescape_core::{
-    ipc::{IndexedQuery, Page, QueryPage, RequestError, Root, ScanOptions, ScanPhase, Status},
+    ipc::{
+        ChangeKind, ChangePage, ChangeRow, ChangeSort, ChangeSummary, IndexedQuery, Page,
+        QueryPage, RequestError, Root, ScanOptions, ScanPhase, Status,
+    },
     ChildSort, Kind, Node, Progress, ScanError, SortDirection, SortField,
 };
 use std::{env, fs, path::Path};
@@ -24,6 +27,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Page::decl(&config),
         IndexedQuery::decl(&config),
         QueryPage::decl(&config),
+        ChangeKind::decl(&config),
+        ChangeSort::decl(&config),
+        ChangeSummary::decl(&config),
+        ChangeRow::decl(&config),
+        ChangePage::decl(&config),
     ] {
         output.push_str("export ");
         output.push_str(&declaration);

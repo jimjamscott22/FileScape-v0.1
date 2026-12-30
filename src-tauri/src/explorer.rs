@@ -1,6 +1,10 @@
 use filescape_core::{
-    ipc::{IndexedQuery, Page, QueryPage, RequestError, Root, ScanOptions, ScanPhase, Status},
-    scan_with_directory, ChildSort, Node, Options, Progress, Scan, ScanError, SearchFilter,
+    ipc::{
+        ChangeKind, ChangePage, ChangeSort, IndexedQuery, Page, QueryPage, RequestError, Root,
+        ScanOptions, ScanPhase, Status,
+    },
+    scan_with_directory, ChildSort, Comparison, Node, Options, Progress, Scan, ScanError,
+    SearchFilter,
 };
 use std::{
     path::PathBuf,
@@ -27,6 +31,7 @@ struct Session {
 
 struct Job {
     root: PathBuf,
+    options: ScanOptions,
     started: Instant,
     cancel: AtomicBool,
     update: Mutex<Update>,
@@ -40,7 +45,7 @@ struct Update {
 }
 
 enum ScanOutcome {
-    Indexed(Arc<Scan>),
+    Indexed(Arc<Scan>, Option<Arc<Comparison>>),
     Canceled,
     Failed(ScanError),
 }
@@ -107,7 +112,7 @@ pub fn prepare_rescan(
 pub fn start_scan(
     explorer: State<'_, Explorer>,
     root_token: String,
-    options: ScanOptions,
+    mut options: ScanOptions,
 ) -> Result<String, RequestError> {
     if options.excluded_names.len() > 64
         || options
@@ -132,8 +137,21 @@ pub fn start_scan(
         .map(|(_, path)| path.clone())
         .ok_or(RequestError::InvalidRootToken)?;
 
+    options.excluded_names.sort_unstable();
+    options.excluded_names.dedup();
+    let baseline = session.published.as_ref().and_then(|(_, previous)| {
+        if previous.root != path || previous.options != options {
+            return None;
+        }
+        match &lock(&previous.update).result {
+            Some(ScanOutcome::Indexed(index, _)) if !index.canceled => Some(Arc::clone(index)),
+            _ => None,
+        }
+    });
+
     let job = Arc::new(Job {
         root: path,
+        options,
         started: Instant::now(),
         cancel: AtomicBool::new(false),
         update: Mutex::new(Update {
@@ -155,9 +173,9 @@ pub fn start_scan(
             let result = scan_with_directory(
                 &worker.root,
                 Options {
-                    include_hidden: options.include_hidden,
-                    stay_on_filesystem: options.stay_on_filesystem,
-                    excluded_names: &options.excluded_names,
+                    include_hidden: worker.options.include_hidden,
+                    stay_on_filesystem: worker.options.stay_on_filesystem,
+                    excluded_names: &worker.options.excluded_names,
                 },
                 &worker.cancel,
                 |progress, directory| {
@@ -176,6 +194,10 @@ pub fn start_scan(
                     }
                 },
             );
+            let comparison = match (baseline, &result) {
+                (Some(before), Ok(after)) => Comparison::between(&before, after, &worker.cancel),
+                _ => None,
+            };
             let mut session = lock(&sessions);
             let mut update = lock(&worker.update);
             update.last_directory = None;
@@ -184,13 +206,13 @@ pub fn start_scan(
                 Ok(index) => {
                     update.progress = index.progress;
                     let replacing = session.published.is_some();
-                    if replacing && index.canceled {
+                    if replacing && (index.canceled || worker.cancel.load(Ordering::Relaxed)) {
                         ScanOutcome::Canceled
                     } else if replacing && index.len() == 1 && index.progress.errors > 0 {
                         ScanOutcome::Failed(index.progress.last_error.unwrap_or(ScanError::Io))
                     } else {
                         session.published = Some((scan_id, Arc::clone(&worker)));
-                        ScanOutcome::Indexed(Arc::new(index))
+                        ScanOutcome::Indexed(Arc::new(index), comparison.map(Arc::new))
                     }
                 }
             });
@@ -223,10 +245,10 @@ pub fn get_scan_status(
     let update = lock(&job.update);
     let (phase, root_id, error, elapsed) = match &update.result {
         None => (ScanPhase::Scanning, None, None, job.started.elapsed()),
-        Some(ScanOutcome::Indexed(scan)) if scan.canceled => {
+        Some(ScanOutcome::Indexed(scan, _)) if scan.canceled => {
             (ScanPhase::Canceled, Some(0), None, update.elapsed)
         }
-        Some(ScanOutcome::Indexed(_)) => (ScanPhase::Completed, Some(0), None, update.elapsed),
+        Some(ScanOutcome::Indexed(_, _)) => (ScanPhase::Completed, Some(0), None, update.elapsed),
         Some(ScanOutcome::Canceled) => (ScanPhase::Canceled, None, None, update.elapsed),
         Some(ScanOutcome::Failed(error)) => (ScanPhase::Failed, None, Some(*error), update.elapsed),
     };
@@ -242,9 +264,11 @@ pub fn get_scan_status(
 
 #[tauri::command]
 pub fn cancel_scan(explorer: State<'_, Explorer>, scan_id: String) -> Result<(), RequestError> {
-    current_job(&explorer, &scan_id)?
-        .cancel
-        .store(true, Ordering::Relaxed);
+    let job = current_job(&explorer, &scan_id)?;
+    let update = lock(&job.update);
+    if update.result.is_none() {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -252,7 +276,7 @@ fn current_index(explorer: &Explorer, id: &str) -> Result<Arc<Scan>, RequestErro
     let job = current_job(explorer, id)?;
     let update = lock(&job.update);
     match &update.result {
-        Some(ScanOutcome::Indexed(index)) => Ok(Arc::clone(index)),
+        Some(ScanOutcome::Indexed(index, _)) => Ok(Arc::clone(index)),
         _ => Err(RequestError::NotReady),
     }
 }
@@ -383,6 +407,33 @@ pub async fn query_index(
             .map(|id| index.node(id).expect("indexed result"))
             .collect();
         Ok(QueryPage { items, next_cursor })
+    })
+    .await
+    .map_err(|_| RequestError::WorkerUnavailable)?
+}
+
+#[tauri::command]
+pub async fn get_changes(
+    explorer: State<'_, Explorer>,
+    scan_id: String,
+    filter: Option<ChangeKind>,
+    sort: ChangeSort,
+    cursor: usize,
+    limit: usize,
+) -> Result<Option<ChangePage>, RequestError> {
+    let job = current_job(&explorer, &scan_id)?;
+    let (index, comparison) = match &lock(&job.update).result {
+        Some(ScanOutcome::Indexed(index, comparison)) => (Arc::clone(index), comparison.clone()),
+        _ => return Err(RequestError::NotReady),
+    };
+    let Some(comparison) = comparison else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        comparison
+            .page(&index, filter, sort, cursor, limit)
+            .map(Some)
+            .ok_or(RequestError::InvalidNodeOrPage)
     })
     .await
     .map_err(|_| RequestError::WorkerUnavailable)?
