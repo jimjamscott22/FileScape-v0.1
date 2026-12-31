@@ -16,6 +16,7 @@ fn main() {
             explorer::get_directories,
             explorer::get_node_details,
             explorer::query_index,
+            explorer::get_file_types,
             explorer::get_changes,
             explorer::get_directory_trail,
         ])

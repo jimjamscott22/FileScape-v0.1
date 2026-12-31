@@ -1,7 +1,8 @@
 use filescape_core::{
     ipc::{
-        ChangeKind, ChangePage, ChangeRow, ChangeSort, ChangeSummary, IndexedQuery, Page,
-        QueryPage, RequestError, Root, ScanOptions, ScanPhase, Status,
+        ChangeKind, ChangePage, ChangeRow, ChangeSort, ChangeSummary, FileType, FileTypePage,
+        FileTypeRow, IndexedQuery, Page, QueryPage, RequestError, Root, ScanOptions, ScanPhase,
+        Status,
     },
     ChildSort, Kind, Node, Progress, ScanError, SortDirection, SortField,
 };
@@ -27,6 +28,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Page::decl(&config),
         IndexedQuery::decl(&config),
         QueryPage::decl(&config),
+        FileType::decl(&config),
+        FileTypeRow::decl(&config),
+        FileTypePage::decl(&config),
         ChangeKind::decl(&config),
         ChangeSort::decl(&config),
         ChangeSummary::decl(&config),

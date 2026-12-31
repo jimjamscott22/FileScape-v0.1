@@ -26,6 +26,8 @@ Open **Storage map** to compare logical sizes across the folder. Expand **Other 
 
 Re-scan a folder with the same settings in the current session, then open **Changes** to see added, removed, and resized files. Filter by change type, sort by logical or allocated byte change, and use **Go to location** to inspect a file in the new scan. A partial scan shows verified file changes and leaves scope totals unavailable. Allocated totals count hard-linked files once.
 
+Open **File types** after a scan to see which extensions account for the most logical bytes. Select a group to inspect the matching files or jump to their folders. Each indexed file entry contributes to the total, including hard links and zero-byte files. Partial scans show totals for the files indexed so far.
+
 Run `pnpm dev` and open http://localhost:1420 for the labeled browser demo. The demo uses built-in fixtures and requires no native prerequisites.
 
 ## Shared IPC types

@@ -49,6 +49,30 @@ test("shows the last reported folder and average scan rate only while scanning",
   await expect(footer).not.toContainText("Last reported folder");
 });
 
+test("ranks file types by logical bytes and opens a matching file in its folder", async ({ page }) => {
+  await chooseDemo(page);
+  await page.getByRole("button", { name: "Start scan" }).click();
+  await page.getByRole("button", { name: "File types", exact: true }).click();
+  const breakdown = page.getByRole("table", { name: "File type breakdown" });
+  const firstGroup = breakdown.getByRole("row").nth(1);
+  await expect(firstGroup.getByRole("button", { name: ".csv", exact: true })).toBeVisible();
+  await expect(firstGroup.getByTitle("9,007,199,254,740,993 B", { exact: true })).toBeVisible();
+  const txt = breakdown.getByRole("row").filter({ has: page.getByRole("button", { name: ".txt", exact: true }) });
+  await expect(txt.getByRole("cell", { name: "3", exact: true })).toBeVisible();
+  await expect(txt.getByTitle("16,696 B", { exact: true })).toBeVisible();
+  await expect(page.getByText("Partial scan. Totals include the files indexed so far.")).toBeVisible();
+
+  await breakdown.getByRole("button", { name: "No extension", exact: true }).click();
+  const results = page.getByRole("list", { name: "Files in this group" });
+  await expect(results.getByRole("button", { name: ".preferences", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Back to file types", exact: true }).click();
+  await txt.getByRole("button", { name: ".txt", exact: true }).click();
+  await expect(results.getByRole("listitem")).toHaveCount(3);
+  await results.getByRole("button", { name: "Go to location of empty.txt", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Notes", exact: true })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "Inspector" }).getByText("/FileScape Demo/Notes/empty.txt")).toBeVisible();
+});
+
 test("cancels, shows partial results, and replaces the index on a subsequent scan", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 667 });
   await chooseDemo(page);
