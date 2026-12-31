@@ -11,7 +11,7 @@ FileScape has installers for **Windows x64** and **Ubuntu 24.04 x64**. There is 
 | Platform | Artifact | Install |
 | --- | --- | --- |
 | Windows x64 | `filescape-windows-x64` | Run the `*-setup.exe`, then launch FileScape from the Start menu. |
-| Ubuntu 24.04 x64 | `filescape-ubuntu-24.04-x64` | Run `sudo apt install ./<installer>.deb` with the real filename, then launch FileScape from the application menu. |
+| Ubuntu 24.04 x64 | `filescape-ubuntu-24.04-x64` | In an Ubuntu terminal (bash), run `sudo apt install ./<installer>.deb` with the real filename, then launch FileScape from the application menu. |
 
 The Windows installer installs for the current user only. CI builds are **unsigned**.
 
@@ -19,18 +19,25 @@ The Windows installer installs for the current user only. CI builds are **unsign
 
 You need Node.js 24, pnpm 11, stable Rust and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your operating system.
 
-On Ubuntu, CI installs these packages:
+On Ubuntu, first install the packages that CI installs. Skip this step on Windows.
+
+**Ubuntu only (bash)**
 
 ```sh
+sudo apt-get update
 sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 ```
 
-Then build:
+Then build from the repository root ([clone it](Development#run-it) first).
+
+**PowerShell (Windows) or bash (Ubuntu)**
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm tauri build --ci -- --locked
+pnpm tauri build --ci '--' --locked
 ```
+
+Keep the quotes around `'--'`. Without them, PowerShell can remove the `--` before pnpm sees it, and the build rejects `--locked`. Bash treats `'--'` the same as `--`.
 
 The installer is written to `target/release/bundle/nsis/` on Windows or `target/release/bundle/deb/` on Ubuntu.
 

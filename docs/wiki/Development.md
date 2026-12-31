@@ -9,6 +9,10 @@
 
 ## Run it
 
+Commands on this page run unchanged in PowerShell and bash unless a label says otherwise. Run them from the repository root.
+
+**PowerShell or bash**
+
 ```sh
 git clone https://github.com/jimjamscott22/FileScape-v0.1.git
 cd FileScape-v0.1
@@ -17,6 +21,8 @@ pnpm tauri dev
 ```
 
 To work on the interface alone, run `pnpm dev` and open <http://localhost:1420>. This browser demo uses built-in sample data and needs no native prerequisites.
+
+If PowerShell says that running scripts is disabled when you run `pnpm`, type `pnpm.cmd` in its place.
 
 ## Repository layout
 
@@ -30,6 +36,8 @@ To work on the interface alone, run `pnpm dev` and open <http://localhost:1420>.
 
 ## Checks
 
+**PowerShell or bash**
+
 ```sh
 pnpm check:ipc
 pnpm build
@@ -41,7 +49,21 @@ cargo test --locked -p filescape-core
 cargo check --locked -p filescape
 ```
 
-`cargo check -p filescape` needs the native prerequisites. To run browser tests with a Chromium you already have, set `FILESCAPE_CHROMIUM_PATH`.
+`cargo check -p filescape` needs the native prerequisites. To run browser tests with a Chromium you already have, set `FILESCAPE_CHROMIUM_PATH` to its executable before `pnpm test`. The setting lasts until you close the terminal. Replace the example path with yours.
+
+**PowerShell (Windows)**
+
+```powershell
+$env:FILESCAPE_CHROMIUM_PATH = 'C:\path\to\chrome.exe'
+pnpm test
+```
+
+**bash (Ubuntu)**
+
+```sh
+export FILESCAPE_CHROMIUM_PATH=/path/to/chromium
+pnpm test
+```
 
 CI runs on every pull request and on pushes to `main`, on Ubuntu 24.04 and Windows. Browser tests run on Ubuntu only, and they exercise the demo adapter, not the native scanner.
 
