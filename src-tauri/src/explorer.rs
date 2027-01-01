@@ -1,7 +1,7 @@
 use filescape_core::{
     ipc::{
-        ChangeKind, ChangePage, ChangeSort, IndexedQuery, Page, QueryPage, RequestError, Root,
-        ScanOptions, ScanPhase, Status,
+        ChangeKind, ChangePage, ChangeSort, FileTypePage, IndexedQuery, Page, QueryPage,
+        RequestError, Root, ScanOptions, ScanPhase, Status,
     },
     scan_with_directory, ChildSort, Comparison, Node, Options, Progress, Scan, ScanError,
     SearchFilter,
@@ -400,6 +400,7 @@ pub async fn query_index(
                 )
             }
             IndexedQuery::Diagnostics => index.diagnostics(cursor, limit),
+            IndexedQuery::FileType { file_type } => index.files_of_type(&file_type, cursor, limit),
         };
         let (ids, next_cursor) = page.ok_or(RequestError::InvalidNodeOrPage)?;
         let items = ids
@@ -407,6 +408,23 @@ pub async fn query_index(
             .map(|id| index.node(id).expect("indexed result"))
             .collect();
         Ok(QueryPage { items, next_cursor })
+    })
+    .await
+    .map_err(|_| RequestError::WorkerUnavailable)?
+}
+
+#[tauri::command]
+pub async fn get_file_types(
+    explorer: State<'_, Explorer>,
+    scan_id: String,
+    cursor: usize,
+    limit: usize,
+) -> Result<FileTypePage, RequestError> {
+    let index = current_index(&explorer, &scan_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        index
+            .file_types(cursor, limit)
+            .ok_or(RequestError::InvalidNodeOrPage)
     })
     .await
     .map_err(|_| RequestError::WorkerUnavailable)?

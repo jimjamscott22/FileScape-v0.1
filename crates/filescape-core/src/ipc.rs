@@ -81,6 +81,36 @@ pub enum IndexedQuery {
         minimum_bytes: Option<String>,
     },
     Diagnostics,
+    FileType {
+        file_type: FileType,
+    },
+}
+
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FileType {
+    Extension { suffix: String },
+    NoExtension,
+    UndecodableExtension,
+}
+
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTypeRow {
+    pub file_type: FileType,
+    pub files: usize,
+    pub logical_bytes: String,
+}
+
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTypePage {
+    pub items: Vec<FileTypeRow>,
+    pub next_cursor: Option<usize>,
+    pub partial: bool,
 }
 
 #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]

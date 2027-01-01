@@ -12,6 +12,8 @@ import {
   type ChangeSort,
   type ChangeSummary,
   type ChildSort,
+  type FileType,
+  type FileTypePage,
   type IndexedQuery,
   type Node,
   type Page,
@@ -244,6 +246,7 @@ export function App() {
 
 type TablePosition = { offset: number; scrollTop: number; scrollLeft: number };
 type Visit = { trail: Node[]; selected: Node; sort: ChildSort; table?: TablePosition };
+type ScanQueryMode = "search" | "diagnostics";
 
 function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number; excluded: number }) {
   const readTable = useRef<() => TablePosition | undefined>(null);
@@ -253,7 +256,7 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
   const trail = visit?.trail ?? [];
   const [sort, setSort] = useState<ChildSort>(defaultSort);
   const [selected, setSelected] = useState<Node | null>(null);
-  const [view, setView] = useState<IndexedQuery["mode"] | "changes" | null>(null);
+  const [view, setView] = useState<ScanQueryMode | "fileTypes" | "changes" | null>(null);
   const [mapOpen, setMapOpen] = useState(false);
   const [problem, setProblem] = useState("");
   const workspace = useRef<HTMLElement>(null);
@@ -372,6 +375,8 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
             onClick={() => showQuery(view === "search" ? null : "search")}>Search scan</button>
           <button disabled={!folder} aria-pressed={view === "diagnostics"}
             onClick={() => showQuery(view === "diagnostics" ? null : "diagnostics")}>Errors &amp; skipped</button>
+          <button disabled={!folder} aria-pressed={view === "fileTypes"}
+            onClick={() => showQuery(view === "fileTypes" ? null : "fileTypes")}>File types</button>
           <button disabled={!folder} aria-pressed={view === "changes"}
             onClick={() => showQuery(view === "changes" ? null : "changes")}>Changes</button>
         </div>
@@ -386,7 +391,9 @@ function Browser({ scanId, rootId, excluded }: { scanId: string; rootId: number;
             selected={inspected}
             onNavigate={navigate}
           />}
-          contents={view === "changes" ? <ScanChanges scanId={scanId} navigate={navigate} /> : view ? <ScanQueryPanel
+          contents={view === "changes" ? <ScanChanges scanId={scanId} navigate={navigate} />
+            : view === "fileTypes" ? <ScanFileTypes scanId={scanId} selected={inspected} onSelect={setSelected} navigate={navigate} />
+            : view ? <ScanQueryPanel
             key={view}
             mode={view}
             scanId={scanId}
@@ -425,6 +432,74 @@ type QueryActions = {
   onSelect: (entry: Node) => void;
   navigate: (trail: Node[], entry: Node) => void;
 };
+
+function fileTypeLabel(fileType: FileType) {
+  switch (fileType.kind) {
+    case "extension": return `.${fileType.suffix}`;
+    case "noExtension": return "No extension";
+    case "undecodableExtension": return "Unreadable extension";
+  }
+}
+
+function ScanFileTypes(actions: QueryActions) {
+  const { scanId } = actions;
+  const [cursors, setCursors] = useState([0]);
+  const [page, setPage] = useState<FileTypePage | null>(null);
+  const [problem, setProblem] = useState("");
+  const [query, setQuery] = useState<Extract<IndexedQuery, { mode: "fileType" }> | null>(null);
+  const cursor = cursors.at(-1)!;
+
+  useEffect(() => {
+    let active = true;
+    explorer.fileTypes(scanId, cursor, pageSize).then((result) => {
+      if (active) setPage(result);
+    }, (error) => { if (active) setProblem(errorText(error)); });
+    return () => { active = false; };
+  }, [scanId, cursor]);
+
+  function changePage(next: number[]) {
+    setPage(null);
+    setProblem("");
+    setCursors(next);
+  }
+
+  return (
+    <section className="contents" aria-labelledby="scan-file-types">
+      <h1 id="scan-file-types">{query ? `Files · ${fileTypeLabel(query.fileType)}` : "File types"}</h1>
+      {page?.partial && <p>Partial scan. Totals include the files indexed so far.</p>}
+      {query ? <>
+        <button autoFocus onClick={() => setQuery(null)}>Back to file types</button>
+        <IndexResults {...actions} query={query} />
+      </> : <>
+        {problem && <p className="alert" role="alert">{problem}</p>}
+        {!page ? (!problem && <p role="status">Loading file types…</p>) : page.items.length === 0 ? (
+          <p role="status">No files were indexed.</p>
+        ) : (
+          <table className="file-types-table" aria-label="File type breakdown">
+            <thead><tr><th scope="col">Extension</th><th scope="col">Files</th><th scope="col" aria-sort="descending">Logical size</th></tr></thead>
+            <tbody>
+              {page.items.map(({ fileType, files, logicalBytes }) => {
+                const label = fileTypeLabel(fileType);
+                return <tr key={label}>
+                  <th scope="row"><button className="entry" onClick={() => setQuery({ mode: "fileType", fileType })}>{label}</button></th>
+                  <td>{number.format(files)}</td>
+                  <td title={bytes(logicalBytes)}>{compactBytes(BigInt(logicalBytes))}</td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+        )}
+        {(cursors.length > 1 || page?.nextCursor != null) && <nav className="pagination" aria-label="File type pages">
+          <button disabled={cursors.length === 1} onClick={() => changePage(cursors.slice(0, -1))}>Previous</button>
+          <span>Page {cursors.length}</span>
+          <button disabled={page?.nextCursor == null} onClick={() => {
+            if (page?.nextCursor != null) changePage([...cursors, page.nextCursor]);
+          }}>Next</button>
+        </nav>}
+      </>}
+    </section>
+  );
+}
 
 const changeLabels: Record<ChangeKind, string> = { added: "Added", removed: "Removed", resized: "Resized" };
 
@@ -531,7 +606,7 @@ function ScanChanges({ scanId, navigate }: Pick<QueryActions, "scanId" | "naviga
 }
 
 function ScanQueryPanel({ mode, excluded, ...actions }: QueryActions & {
-  mode: IndexedQuery["mode"];
+  mode: ScanQueryMode;
   excluded: number;
 }) {
   const [search, setSearch] = useState<{ query: SearchQuery; attempt: number } | null>(null);
@@ -623,9 +698,9 @@ function IndexResults({ scanId, selected, onSelect, navigate, query }: QueryActi
   return <>
     {problem && <p className="alert" role="alert">{problem}</p>}
     {!page ? (!problem && <p role="status">Loading results…</p>) : page.items.length === 0 ? (
-      <p role="status">{query.mode === "search" ? "No indexed entries match these filters." : "No indexed errors or partial folders."}</p>
+      <p role="status">{query.mode === "diagnostics" ? "No indexed errors or partial folders." : "No indexed entries match these filters."}</p>
     ) : (
-      <ul className="query-results" aria-label={query.mode === "search" ? "Search results" : "Scan diagnostics"}>
+      <ul className="query-results" aria-label={query.mode === "diagnostics" ? "Scan diagnostics" : query.mode === "fileType" ? "Files in this group" : "Search results"}>
         {page.items.map((entry) => <li key={entry.id}>
           <div className="query-result">
             <button className="entry" aria-pressed={selected.id === entry.id} onClick={() => onSelect(entry)}>{entry.name}</button>

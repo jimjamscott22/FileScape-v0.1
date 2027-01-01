@@ -34,6 +34,8 @@ This document tracks architectural, UX, and product-direction improvements for F
   - Unix uses block counts and device/inode identities. Windows reads allocation and 128-bit file IDs through metadata handles, with separate handling for sparse and compressed files.
 - [x] **2D storage visualization (treemap)**
   - Open the Storage map to see the largest entries by logical bytes. Selecting a tile reveals its table row and updates the Inspector. Open a folder tile to drill down with the directory tree and breadcrumbs. Smaller and zero-byte entries remain available in the table.
+- [x] **File type breakdown**
+  - Rank extensions by total logical bytes across the scan and drill into the matching files. Show counts and retain exact byte totals, including for partial scans.
 
 ---
 

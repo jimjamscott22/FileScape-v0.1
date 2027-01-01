@@ -10,14 +10,19 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
+        OnceLock,
     },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::storage::{self, StorageMetadata};
+use crate::{
+    ipc::FileTypeRow,
+    storage::{self, StorageMetadata},
+};
 
 mod comparison;
+mod file_types;
 pub use comparison::Comparison;
 
 const FLAG_PARTIAL: u16 = 1 << 0;
@@ -421,6 +426,7 @@ pub struct Scan {
     nodes: Vec<NodeRecord>,
     names: NameArena,
     devices: Vec<u64>,
+    file_types: OnceLock<Vec<FileTypeRow>>,
     pub progress: Progress,
     pub canceled: bool,
 }
@@ -1322,6 +1328,7 @@ pub fn scan_with_directory(
         nodes: vec![root_record],
         names,
         devices,
+        file_types: OnceLock::new(),
         progress: Progress {
             entries: 1,
             ..Progress::default()

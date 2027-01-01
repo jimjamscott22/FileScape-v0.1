@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-import type { ChangePage, ChangeRow, ChangeSort, ChildSort, IndexedQuery, Node, Page, QueryPage, Root, ScanOptions, SortDirection, Status } from "./ipc.generated";
+import type { ChangePage, ChangeRow, ChangeSort, ChildSort, FileTypePage, FileTypeRow, IndexedQuery, Node, Page, QueryPage, Root, ScanOptions, SortDirection, Status } from "./ipc.generated";
 
 export type * from "./ipc.generated";
 export type SearchQuery = Extract<IndexedQuery, { mode: "search" }>;
@@ -21,6 +21,8 @@ const native = {
   details: (scanId: string, nodeId: number) => invoke<Node>("get_node_details", { scanId, nodeId }),
   query: (scanId: string, query: IndexedQuery, cursor: number, limit: number) =>
     invoke<QueryPage>("query_index", { scanId, query, cursor, limit }),
+  fileTypes: (scanId: string, cursor: number, limit: number) =>
+    invoke<FileTypePage>("get_file_types", { scanId, cursor, limit }),
   changes: (scanId: string, filter: ChangeRow["kind"] | null, sort: ChangeSort, cursor: number, limit: number) =>
     invoke<ChangePage | null>("get_changes", { scanId, filter, sort, cursor, limit }),
   directoryTrail: (scanId: string, nodeId: number) => invoke<Node[]>("get_directory_trail", { scanId, nodeId }),
@@ -77,6 +79,11 @@ const kindRank: Record<Node["kind"], number> = {
 
 function asciiLower(text: string) {
   return text.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
+function demoExtension(name: string) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && dot < name.length - 1 ? asciiLower(name.slice(dot + 1)) : null;
 }
 
 function cmpCodePoints(a: string, b: string) {
@@ -284,6 +291,12 @@ const demo: typeof native = {
     const entries = nodes.filter((entry) => {
       if (entry.id < cursor) return false;
       if (query.mode === "diagnostics") return entry.error !== null || (entry.kind === "directory" && entry.partial);
+      if (query.mode === "fileType") {
+        if (entry.kind !== "file") return false;
+        const suffix = demoExtension(entry.name);
+        return query.fileType.kind === "extension" ? suffix === query.fileType.suffix :
+          query.fileType.kind === "noExtension" && suffix === null;
+      }
       if (entry.parentId === null || (query.kind !== null && query.kind !== entry.kind)) return false;
       if (query.minimumBytes !== null && (entry.logicalBytes === null || BigInt(entry.logicalBytes) < BigInt(query.minimumBytes))) {
         return false;
@@ -293,6 +306,28 @@ const demo: typeof native = {
       return name.includes(asciiLower(query.name)) && (!query.extension || (dot > 0 && name.slice(dot + 1) === asciiLower(query.extension)));
     });
     return { items: entries.slice(0, limit), nextCursor: entries[limit]?.id ?? null };
+  },
+  fileTypes: async (id, cursor, limit) => {
+    const nodes = await demoIndex(id);
+    const totals = new Map<string | null, { files: number; bytes: bigint }>();
+    for (const entry of nodes) {
+      if (entry.kind !== "file") continue;
+      const suffix = demoExtension(entry.name);
+      const total = totals.get(suffix) ?? { files: 0, bytes: 0n };
+      total.files++;
+      total.bytes += BigInt(entry.logicalBytes ?? 0);
+      totals.set(suffix, total);
+    }
+    const sorted = [...totals].sort(([aSuffix, a], [bSuffix, b]) =>
+      a.bytes > b.bytes ? -1 : a.bytes < b.bytes ? 1 :
+        aSuffix === null ? 1 : bSuffix === null ? -1 : cmpCodePoints(aSuffix, bSuffix));
+    const end = cursor + limit;
+    const items = sorted.slice(cursor, end).map(([suffix, total]): FileTypeRow => ({
+      fileType: suffix === null ? { kind: "noExtension" } : { kind: "extension", suffix },
+      files: total.files,
+      logicalBytes: total.bytes.toString(),
+    }));
+    return { items, nextCursor: end < sorted.length ? end : null, partial: nodes[0]?.partial ?? false };
   },
   changes: async (id, filter, sort, cursor, limit) => {
     const comparison = jobFor(id).comparison;
